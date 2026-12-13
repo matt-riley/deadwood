@@ -104,6 +104,8 @@ pub struct NamespaceMember {
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct FileRecord {
     #[serde(default)]
+    pub suppressions: Vec<(u32, Option<String>)>,
+    #[serde(default)]
     pub class_members: Vec<NamespaceMember>,
     #[serde(default)]
     pub dynamic_references: Vec<String>,

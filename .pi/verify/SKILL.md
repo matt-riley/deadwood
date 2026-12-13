@@ -99,6 +99,7 @@ assume without re-running.
 | Incomplete analysis | `$D "$FIXTURE" --config /nope.toml` | exit **2**, `deadwood: configuration file not found: /nope.toml`; a broken config never reports clean | none |
 | Issue selection | `--include unused_file`; `--exclude unused_export` | baseline 12 findings across 5 kinds; `--include unused_file` leaves 4; `--exclude unused_export` leaves 11 | none |
 | `--all` | `--all` on the entry-exports scratch | alias for `--include-entry-exports` (`src/main.rs:302`); no effect on the fixture (its entry file exports nothing) | none |
+| File suppressions | Add `[ignore_issues]` with `"src/dead.ts" = ["unused_file"]` to the fixture config | 11 findings, 3 unused files; replacing `unused_file` with an unknown issue exits 2 | fresh fixture copy |
 | Rules: severity and suppression | drive below | `[rules] unused_export = "warn"` prints `severity: warn` and keeps exit 0 under the default `--fail-on error`; `= "error"` exits 1; `unused_file = "off"` drops the finding | none |
 | Reporters | `--format json\|text\|compact\|markdown\|sarif\|github-actions` | text: `unlisted_dependency src/extra_mod.rs:1 missing_crate [high]` (the bracket is **confidence**, not severity, `src/report.rs:447`); markdown starts `\| Rule \| File \| Name \| Severity \|`; SARIF `2.1.0` with 12 results; github-actions `::error file=…,line=…,title=…` | none |
 | — `compact` | `--format compact` | **identical to `text`**: `Format::Text \| Format::Compact` share one renderer (`src/main.rs:395`), verified byte-identical | none |
@@ -129,7 +130,7 @@ assume without re-running.
 
 ```sh
 # Rules, severity and suppression. The suppression comment applies to its own
-# line AND the next one (src/report.rs:356-364), so space findings apart to see
+# line AND the next one (src/report.rs, apply_rules), so space findings apart to see
 # which one a comment actually controls.
 S=$(mktemp -d); mkdir -p "$S/src"
 printf '{"private":true}\n' >"$S/package.json"
@@ -180,23 +181,10 @@ doctor output and the recorded revision as evidence.
 
 ## Known broken, and what this recipe does not cover
 
-- **`[ignore_issues]` does not work** (measured; not fixed here, and not a
-  reason to soften this recipe). The shape README documents at
-  `README.md:127`, `"src/dead.ts" = ["unused_file"]`, exits 2 with
-  `unknown issue type: src/dead.ts` because `validate_config` checks the
-  map's *file* keys against `ISSUE_TYPES` (`src/discover.rs:515`). The
-  inverted shape, `unused_file = ["src/dead.ts"]`, validates and exits 0 but
-  never matches a finding. No test mentions `ignore_issues`. Use
-  `deadwood-ignore` comments or `[rules] = "off"` until it is fixed.
 - **`--format compact` is a synonym for `text`**, byte-identical output
   (`src/main.rs:395`). Either it is kept deliberately or the distinct compact
   renderer was never wired up; the recipe cannot tell which, so it must not
   claim the two differ.
-- **A suppression comment leaks onto the next line.** `src/report.rs:356-364`
-  tests both the finding's own line and the previous one, so
-  `export const quiet = 2; // deadwood-ignore: unused_export` also hides an
-  `unused_export` on the following line. Measured; harmless for the
-  comment-above-the-code style it was written for, confusing otherwise.
 - `.gitignore` is honoured only inside a git work tree: a copied project
   without `.git` ignores its `.gitignore` (measured). Verify gitignore
   behaviour in a git work tree or not at all.

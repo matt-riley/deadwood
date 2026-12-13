@@ -505,6 +505,7 @@ fn validate_config(config: &Config) -> Result<(), String> {
         .chain(&config.project)
         .chain(&config.exclude)
         .chain(config.workspaces.keys())
+        .chain(config.ignore_issues.keys())
     {
         GlobBuilder::new(pattern.strip_prefix('!').unwrap_or(pattern))
             .build()
@@ -514,7 +515,7 @@ fn validate_config(config: &Config) -> Result<(), String> {
         .rules
         .keys()
         .chain(&config.include)
-        .chain(config.ignore_issues.keys())
+        .chain(config.ignore_issues.values().flatten())
     {
         if !crate::report::ISSUE_TYPES.contains(&kind.as_str()) {
             return Err(format!("unknown issue type: {kind}"));

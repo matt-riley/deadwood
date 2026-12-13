@@ -103,6 +103,107 @@ fn missing_entries_are_incomplete_and_invalid_config_is_an_error() {
     assert_eq!(o.status.code(), Some(2));
 }
 #[test]
+fn ignore_issues_checks_paths_and_issue_names_separately() {
+    let f = fixture();
+    for path in ["src/leaf.ts", "src/*.ts"] {
+        f.write(
+            "deadwood.toml",
+            &format!("[ignore_issues]\n'{path}'=['unused_export']"),
+        );
+        let o = cli(&f, &[]);
+        let d = doc(&o);
+        assert_eq!(o.status.code(), Some(1));
+        assert_eq!(d["findings"].as_array().unwrap().len(), 1);
+        assert_eq!(d["findings"][0]["name"], "old");
+    }
+    f.write(
+        "deadwood.toml",
+        "[ignore_issues]\n'src/*.ts'=['unused_file']",
+    );
+    let d = doc(&cli(&f, &["--include", "unused_export"]));
+    assert_eq!(d["findings"].as_array().unwrap().len(), 1);
+    assert_eq!(d["findings"][0]["name"], "unused");
+
+    for (rule, error) in [
+        ("'src/leaf.ts'=['typo']", "unknown issue type: typo"),
+        ("'src/['=[]", "invalid pattern"),
+    ] {
+        f.write("deadwood.toml", &format!("[ignore_issues]\n{rule}"));
+        let o = cli(&f, &[]);
+        assert_eq!(o.status.code(), Some(2));
+        assert!(String::from_utf8_lossy(&o.stderr).contains(error));
+    }
+}
+#[test]
+fn only_comment_directives_with_whole_issue_names_suppress_exports() {
+    let f = fixture();
+    f.write(
+        "src/leaf.ts",
+        r#"
+export const used = "// deadwood-ignore";
+export const visible = 1;
+// deadwood-ignore: unused_export_suffix
+export const alsoVisible = 2;
+// deadwood-ignore: unused_export=
+export const equals = 3;
+// deadwood-ignore: unused_export]
+export const bracket = 4;
+/* deadwood-ignore: unused_export*/
+export const hidden = 3;
+export const quiet = 4; // deadwood-ignore
+export const adjacent = 5;
+"#,
+    );
+    for _ in 0..2 {
+        let o = cli(&f, &["--include", "unused_export", "--cache"]);
+        assert_eq!(o.status.code(), Some(1));
+        let d = doc(&o);
+        let findings = d["findings"].as_array().unwrap();
+        assert_eq!(findings.len(), 4);
+        for name in ["visible", "alsoVisible", "equals", "bracket"] {
+            assert!(findings.iter().any(|f| f["name"] == name));
+        }
+    }
+}
+#[test]
+fn workspace_fixes_and_traces_stay_scoped_across_rescan() {
+    let f = Fixture::new(&[
+        ("package.json", r#"{"workspaces":["packages/*"]}"#),
+        (
+            "packages/a/package.json",
+            r#"{"name":"a","dependencies":{"old":"*"}}"#,
+        ),
+        ("packages/a/src/index.ts", "console.log('a')"),
+        (
+            "packages/b/package.json",
+            r#"{"name":"b","dependencies":{"keep":"*"}}"#,
+        ),
+        ("packages/b/src/index.ts", "console.log('b')"),
+    ]);
+    for dry in [true, false] {
+        let mut args = vec!["--fix", "--workspace", "a", "--trace"];
+        if dry {
+            args.push("--dry-run");
+        }
+        let o = cli(&f, &args);
+        let d = doc(&o);
+        assert_eq!(o.status.code(), Some(i32::from(dry)));
+        assert_eq!(d["fixes"].as_array().unwrap().len(), 1);
+        assert_eq!(d["fixes"][0]["file"], "packages/a/package.json");
+        assert_eq!(d["summary"]["unused_dependencies"], usize::from(dry));
+        let traces = d["traces"].as_array().unwrap();
+        assert!(!traces.is_empty());
+        assert!(
+            traces
+                .iter()
+                .all(|t| t["file"].as_str().unwrap().starts_with("packages/a/"))
+        );
+    }
+    let d = doc(&cli(&f, &[]));
+    assert_eq!(d["findings"].as_array().unwrap().len(), 1);
+    assert_eq!(d["findings"][0]["name"], "keep");
+}
+#[test]
 fn globs_suppressions_and_entry_exports_work() {
     let f = Fixture::new(&[
         ("package.json", r#"{"private":true}"#),

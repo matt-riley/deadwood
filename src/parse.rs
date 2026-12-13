@@ -40,6 +40,7 @@ pub fn parse_with(
     let mut namespace_members = Vec::new();
     let mut package = None;
     let mut has_main = false;
+    let mut suppressions = Vec::new();
     walk(
         tree.root_node(),
         source.as_bytes(),
@@ -55,6 +56,7 @@ pub fn parse_with(
         &mut namespace_members,
         &mut package,
         &mut has_main,
+        &mut suppressions,
     );
 
     let mut class_members = Vec::new();
@@ -114,6 +116,7 @@ pub fn parse_with(
     }
 
     FileRecord {
+        suppressions,
         dynamic_references,
         class_members,
         compiled: false,
@@ -153,7 +156,33 @@ fn walk(
     namespace_members: &mut Vec<NamespaceMember>,
     package: &mut Option<String>,
     has_main: &mut bool,
+    suppressions: &mut Vec<(u32, Option<String>)>,
 ) {
+    if matches!(node.kind(), "comment" | "line_comment" | "block_comment") {
+        let comment = node.child_by_field_name("content").unwrap_or(node);
+        let raw = comment.utf8_text(source).unwrap_or_default();
+        let body = raw
+            .strip_prefix("/*")
+            .and_then(|s| s.strip_suffix("*/"))
+            .or_else(|| raw.strip_prefix("//"))
+            .unwrap_or(raw);
+        for (offset, line) in body.lines().enumerate() {
+            let line = line.trim().trim_start_matches(['*', '/', '-']).trim_start();
+            let Some(rest) = line.strip_prefix("deadwood-ignore") else {
+                continue;
+            };
+            let row = (comment.start_position().row + offset + 1) as u32;
+            let rest = rest.trim();
+            if rest.is_empty() {
+                suppressions.push((row, None));
+            } else if let Some(kinds) = rest.strip_prefix(':') {
+                for kind in kinds.split(',') {
+                    suppressions.push((row, Some(kind.trim().to_owned())));
+                }
+            }
+        }
+        return;
+    }
     match language {
         Language::TypeScript | Language::Tsx => visit_typescript(
             node,
@@ -213,6 +242,7 @@ fn walk(
             namespace_members,
             package,
             has_main,
+            suppressions,
         );
     }
 }
