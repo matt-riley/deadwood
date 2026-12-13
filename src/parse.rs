@@ -215,14 +215,7 @@ fn walk(
             member_references,
             has_main,
         ),
-        Language::Lua => visit_lua(
-            node,
-            source,
-            imports,
-            symbols,
-            symbol_references,
-            member_references,
-        ),
+        Language::Lua => visit_lua(node, source, symbols, symbol_references, member_references),
     }
 
     let mut cursor = node.walk();
@@ -349,7 +342,7 @@ fn visit_typescript(
         let name = text(function, source);
         if matches!(name.as_str(), "require" | "import")
             && let Some(arguments) = node.child_by_field_name("arguments")
-            && let Some(raw) = first_string_child(arguments, source)
+            && let Some(raw) = literal_argument(arguments, source)
         {
             imports.push(Import {
                 public: false,
@@ -363,18 +356,32 @@ fn visit_typescript(
                 raw: raw.clone(),
                 line: node.start_position().row as u32 + 1,
             });
-            if name == "require"
+            let bindings = if name == "require"
                 && let Some(parent) = node.parent().filter(|n| n.kind() == "variable_declarator")
                 && let Some(pattern) = parent.child_by_field_name("name")
             {
-                let bindings = if pattern.kind() == "identifier" {
+                if pattern.kind() == "identifier" {
                     vec![SymbolBinding {
                         imported: "*".into(),
                         local: text(pattern, source),
                     }]
                 } else {
                     pattern_names(pattern, source)
-                };
+                }
+            } else if name == "import"
+                || node
+                    .parent()
+                    .is_some_and(|p| p.kind() != "expression_statement")
+            {
+                // A namespace passed to an unknown consumer can use any export.
+                vec![SymbolBinding {
+                    imported: "*".into(),
+                    local: "*".into(),
+                }]
+            } else {
+                Vec::new()
+            };
+            if !bindings.is_empty() {
                 symbol_imports.push(SymbolImport {
                     raw,
                     bindings,
@@ -957,7 +964,7 @@ fn visit_rust(
     if node.kind() == "scoped_identifier" && !inside(node, "use_declaration") {
         let raw = text(node, source);
         let first = raw.split("::").next().unwrap_or("");
-        if !matches!(first, "crate" | "self" | "super" | "std" | "core" | "alloc")
+        if !matches!(first, "std" | "core" | "alloc")
             && first
                 .chars()
                 .next()
@@ -1026,7 +1033,6 @@ fn within_test_module(node: Node<'_>, source: &[u8]) -> bool {
 fn visit_lua(
     node: Node<'_>,
     source: &[u8],
-    imports: &mut Vec<Import>,
     symbols: &mut Vec<SymbolDefinition>,
     symbol_references: &mut Vec<String>,
     member_references: &mut Vec<MemberReference>,
@@ -1084,24 +1090,6 @@ fn visit_lua(
             }
         }
     }
-    if node.kind() != "function_call" {
-        return;
-    }
-
-    let call = text(node, source);
-    for name in ["require", "dofile", "loadfile"] {
-        if let Some(raw) = literal_call_argument(&call, name) {
-            imports.push(Import {
-                public: false,
-                type_only: false,
-                alias: None,
-                raw,
-                line: node.start_position().row as u32 + 1,
-                kind: ImportKind::Module,
-            });
-            break;
-        }
-    }
 }
 
 fn add_symbol(symbols: &mut Vec<SymbolDefinition>, name: String, line: u32, kind: SymbolKind) {
@@ -1119,10 +1107,9 @@ fn add_symbol(symbols: &mut Vec<SymbolDefinition>, name: String, line: u32, kind
     }
 }
 
-fn first_string_child(node: Node<'_>, source: &[u8]) -> Option<String> {
-    let mut cursor = node.walk();
-    node.named_children(&mut cursor)
-        .find_map(|child| string_literal(child, source))
+fn literal_argument(args: Node<'_>, source: &[u8]) -> Option<String> {
+    let first = first_argument(args).filter(|n| matches!(n.kind(), "string" | "string_literal"))?;
+    string_literal(first, source)
 }
 
 fn string_literal(node: Node<'_>, source: &[u8]) -> Option<String> {
@@ -1130,6 +1117,14 @@ fn string_literal(node: Node<'_>, source: &[u8]) -> Option<String> {
     let bytes = value.as_bytes();
     if bytes.len() < 2 {
         return None;
+    }
+    if node.kind() == "raw_string_literal" {
+        return Some(
+            value
+                .strip_prefix('`')?
+                .strip_suffix('`')?
+                .replace('\r', ""),
+        );
     }
     let quote = bytes[0];
     if !matches!(quote, b'\'' | b'"') || bytes[bytes.len() - 1] != quote {
@@ -1140,17 +1135,6 @@ fn string_literal(node: Node<'_>, source: &[u8]) -> Option<String> {
             .replace("\\\\", "\\")
             .replace("\\\"", "\""),
     )
-}
-
-fn literal_call_argument(call: &str, name: &str) -> Option<String> {
-    let prefix = format!("{name}(");
-    let start = call.trim_start().strip_prefix(&prefix)?;
-    let quote = start.as_bytes().first().copied()?;
-    if !matches!(quote, b'\'' | b'"') {
-        return None;
-    }
-    let end = start[1..].find(quote as char)? + 1;
-    Some(start[1..end].to_string())
 }
 
 fn text(node: Node<'_>, source: &[u8]) -> String {
@@ -1174,6 +1158,22 @@ fn is_test_path(path: &str) -> bool {
         || lower.ends_with("_test.rs")
 }
 
+fn first_argument(args: Node<'_>) -> Option<Node<'_>> {
+    let mut cursor = args.walk();
+    args.named_children(&mut cursor).find(|n| !n.is_extra())
+}
+
+fn literal_worker_url(arg: Node<'_>, source: &[u8]) -> bool {
+    arg.kind() == "new_expression"
+        && arg
+            .child_by_field_name("constructor")
+            .is_some_and(|n| text(n, source) == "URL")
+        && arg
+            .child_by_field_name("arguments")
+            .and_then(first_argument)
+            .is_some_and(|n| n.kind() == "string")
+}
+
 fn resources(
     node: Node<'_>,
     source: &[u8],
@@ -1185,7 +1185,7 @@ fn resources(
         Language::TypeScript | Language::Tsx => node
             .child_by_field_name("function")
             .or_else(|| node.child_by_field_name("constructor")),
-        Language::Lua => node.child_by_field_name("name"),
+        Language::Lua if node.kind() == "function_call" => node.child_by_field_name("name"),
         Language::Rust if node.kind() == "macro_invocation" => node.child_by_field_name("macro"),
         _ => None,
     };
@@ -1211,22 +1211,36 @@ fn resources(
                 .child_by_field_name("arguments")
                 .or_else(|| node.child_by_field_name("token_tree"))
                 .or_else(|| node.named_child(1));
-            let literal = args.and_then(|args| first_string_child(args, source));
-            if let Some(raw) = literal {
-                if !matches!(name.as_str(), "require" | "import" | "dofile" | "loadfile") {
-                    // URL paths without a relative prefix are URLs, not local module references.
-                    if name != "URL" || is_relative(&raw) {
-                        imports.push(Import {
-                            public: false,
-                            type_only: false,
-                            raw,
-                            line: node.start_position().row as u32 + 1,
-                            kind: ImportKind::Resource,
-                            alias: None,
-                        });
+            if let Some(raw) = args.and_then(|args| literal_argument(args, source)) {
+                let kind = match (language, name.as_str()) {
+                    (Language::Lua, _) => Some(ImportKind::Module),
+                    // JS module imports are already recorded by visit_typescript.
+                    (_, "require" | "import") => None,
+                    (_, "URL")
+                        if !is_relative(&raw)
+                            && !args
+                                .is_some_and(|a| text(a, source).contains("import.meta.url")) =>
+                    {
+                        None
                     }
+                    _ => Some(ImportKind::Resource),
+                };
+                if let Some(kind) = kind {
+                    imports.push(Import {
+                        public: false,
+                        type_only: false,
+                        alias: None,
+                        raw,
+                        line: node.start_position().row as u32 + 1,
+                        kind,
+                    });
                 }
-            } else if !matches!(name.as_str(), "Worker" | "SharedWorker" | "URL") {
+            } else if name != "URL"
+                && !(matches!(name.as_str(), "Worker" | "SharedWorker")
+                    && args
+                        .and_then(first_argument)
+                        .is_some_and(|arg| literal_worker_url(arg, source)))
+            {
                 dynamic.push(format!(
                     "line {}: non-literal {name} reference",
                     node.start_position().row + 1

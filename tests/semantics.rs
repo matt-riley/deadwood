@@ -1,14 +1,108 @@
 mod common;
 use common::{Fixture, has};
+
+fn fix(f: &Fixture) {
+    let output = std::process::Command::new(env!("CARGO_BIN_EXE_deadwood"))
+        .arg(f.path())
+        .args(["--fix", "--fail-on", "none"])
+        .output()
+        .unwrap();
+    assert!(output.status.success(), "{:?}", output);
+}
+
 #[test]
-fn dynamic_references_make_analysis_incomplete_and_block_destructive_fixes() {
+fn dynamic_import_keeps_exports_when_the_namespace_escapes() {
+    let leaf = "export const used=1;\nexport const other=2;\n";
+    for entry in [
+        "import('./leaf.js').then(m=>m.used);",
+        "console.log(require('./leaf.js').used);",
+    ] {
+        let f = Fixture::new(&[
+            ("package.json", "{}"),
+            ("src/index.ts", entry),
+            ("src/leaf.ts", leaf),
+        ]);
+        let r = f.report();
+        assert!(r.complete);
+        assert_eq!(r.summary.reachable_files, 2);
+        assert!(!has(&r, "unused_export", "used"));
+        fix(&f);
+        assert_eq!(
+            std::fs::read_to_string(f.path().join("src/leaf.ts")).unwrap(),
+            leaf
+        );
+    }
+}
+
+#[test]
+fn namespace_reexports_keep_the_provider_through_aliases() {
+    for entry in [
+        "import {api} from './barrel.js'; console.log(api.run);",
+        "import('./alias.js').then(m=>console.log(m.tools.run));",
+    ] {
+        let f = Fixture::new(&[
+            ("package.json", "{}"),
+            ("src/index.js", entry),
+            ("src/alias.js", "export {api as tools} from './barrel.js';"),
+            ("src/barrel.js", "export * as api from './leaf.js';"),
+            ("src/leaf.js", "export const run=42;"),
+        ]);
+        fix(&f);
+        assert_eq!(
+            std::fs::read_to_string(f.path().join("src/leaf.js")).unwrap(),
+            "export const run=42;",
+            "{entry}"
+        );
+    }
+}
+#[test]
+fn unused_named_reexports_still_require_their_provider_exports() {
     let f = Fixture::new(&[
         ("package.json", "{}"),
-        ("src/index.ts", "const path='./leaf'; import(path)"),
+        ("src/index.ts", "import './barrel.js';"),
+        (
+            "src/barrel.ts",
+            "export {other} from './other.js'; export {original as alias} from './middle.js';",
+        ),
+        ("src/other.ts", "export const other=1;"),
+        ("src/middle.ts", "export * from './leaf.js';"),
+        (
+            "src/leaf.ts",
+            "export const original=2;\nexport const dead=3;\n",
+        ),
+    ]);
+    let r = f.report();
+    assert!(r.complete);
+    assert_eq!(r.summary.reachable_files, 5);
+    let unused: Vec<_> = r
+        .findings
+        .iter()
+        .filter(|finding| finding.kind == "unused_export")
+        .map(|finding| (finding.file.as_str(), finding.name.as_str()))
+        .collect();
+    assert_eq!(unused.len(), 3, "{unused:?}");
+    assert!(unused.contains(&("src/barrel.ts", "other")));
+    assert!(unused.contains(&("src/barrel.ts", "alias")));
+    assert!(unused.contains(&("src/leaf.ts", "dead")));
+    fix(&f);
+    assert_eq!(
+        std::fs::read_to_string(f.path().join("src/other.ts")).unwrap(),
+        "export const other=1;"
+    );
+    assert_eq!(
+        std::fs::read_to_string(f.path().join("src/leaf.ts")).unwrap(),
+        "export const original=2;\nconst dead=3;\n"
+    );
+}
+
+fn assert_dynamic_reference_blocks_deletion(entry: &str) {
+    let f = Fixture::new(&[
+        ("package.json", "{}"),
+        ("src/index.ts", entry),
         ("src/leaf.ts", "export const value=1;"),
     ]);
     let r = f.report();
-    assert!(!r.complete);
+    assert!(!r.complete, "{entry}");
     assert!(r.diagnostics.iter().any(|d| d.kind == "dynamic_reference"));
     let o = std::process::Command::new(env!("CARGO_BIN_EXE_deadwood"))
         .arg(f.path())
@@ -18,6 +112,26 @@ fn dynamic_references_make_analysis_incomplete_and_block_destructive_fixes() {
     assert_eq!(o.status.code(), Some(2));
     assert!(f.path().join("src/leaf.ts").exists());
 }
+
+#[test]
+fn dynamic_references_make_analysis_incomplete_and_block_destructive_fixes() {
+    assert_dynamic_reference_blocks_deletion("const path='./leaf'; import(path)");
+}
+
+#[test]
+fn nonliteral_worker_paths_block_file_deletion() {
+    for expression in [
+        "new Worker(worker)",
+        "new SharedWorker(worker)",
+        "new SharedWorker(worker, 'name')",
+        "new Worker(new URL(worker, import.meta.url))",
+    ] {
+        assert_dynamic_reference_blocks_deletion(&format!(
+            "const worker='./leaf.ts'; {expression};"
+        ));
+    }
+}
+
 #[test]
 fn literal_globs_worker_urls_and_rust_include_create_edges() {
     let f = Fixture::new(&[
@@ -29,7 +143,14 @@ fn literal_globs_worker_urls_and_rust_include_create_edges() {
         ("src/pages/one.ts", "export const page=1;"),
         ("src/worker.ts", "console.log(1)"),
     ]);
-    assert_eq!(f.report().summary.reachable_files, 3);
+    let r = f.report();
+    assert!(r.complete);
+    assert_eq!(r.summary.reachable_files, 3);
+    f.write(
+        "src/index.ts",
+        "new Worker(new URL('worker.ts', import.meta.url));",
+    );
+    assert_eq!(f.report().summary.reachable_files, 2);
     let f = Fixture::new(&[
         (
             "Cargo.toml",

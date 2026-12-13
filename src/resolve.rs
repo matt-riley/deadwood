@@ -486,6 +486,9 @@ fn collect_edges(
                 && (local_ts || matches!(import.kind, ImportKind::Module | ImportKind::RustModule))
                 || targets.is_empty()
                     && import.kind == ImportKind::RustUse
+                    // Only use declarations require a module target. A qualified
+                    // expression can name an item defined at the crate root.
+                    && import.alias.is_some()
                     && import.raw.starts_with("crate::")
             {
                 unresolved.push(Unresolved {
@@ -581,9 +584,6 @@ fn mark_imported_symbols(
         .filter(|(i, _)| reachable[*i])
     {
         for import in &file.symbol_imports {
-            if import.reexport {
-                continue;
-            }
             let targets = resolved
                 .get(&(index, import.raw.clone()))
                 .cloned()
@@ -591,36 +591,29 @@ fn mark_imported_symbols(
             for target in targets {
                 for binding in &import.bindings {
                     if binding.imported == "*" {
-                        let members: Vec<_> = file
+                        if import.reexport && binding.local == "*" {
+                            continue; // Plain export * forwards individual names on demand.
+                        }
+                        let mut members: Vec<_> = file
                             .member_references
                             .iter()
                             .filter(|r| r.namespace == binding.local)
                             .map(|r| r.member.clone())
                             .collect();
-                        if members.is_empty() {
-                            for name in
-                                exported_names(project, resolved, target, &mut HashSet::new())
-                            {
-                                propagate_symbol(
-                                    project,
-                                    resolved,
-                                    target,
-                                    &name,
-                                    used_symbols,
-                                    &mut HashSet::new(),
-                                );
-                            }
-                        } else {
-                            for member in members {
-                                propagate_symbol(
-                                    project,
-                                    resolved,
-                                    target,
-                                    &member,
-                                    used_symbols,
-                                    &mut HashSet::new(),
-                                );
-                            }
+                        // A named namespace re-export escapes the current file.
+                        if import.reexport || members.is_empty() {
+                            members =
+                                exported_names(project, resolved, target, &mut HashSet::new());
+                        }
+                        for member in members {
+                            propagate_symbol(
+                                project,
+                                resolved,
+                                target,
+                                &member,
+                                used_symbols,
+                                &mut HashSet::new(),
+                            );
                         }
                     } else {
                         propagate_symbol(
@@ -631,6 +624,10 @@ fn mark_imported_symbols(
                             used_symbols,
                             &mut HashSet::new(),
                         );
+                        // Named re-exports require the provider binding but create no local one.
+                        if import.reexport {
+                            continue;
+                        }
                         for reference in file
                             .member_references
                             .iter()
