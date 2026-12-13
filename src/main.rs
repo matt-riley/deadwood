@@ -1,7 +1,7 @@
 use clap::{Parser, ValueEnum};
 use deadwood_cli::{
     discover,
-    model::{Project, Report},
+    model::{Graph, Project, Report},
     output, report, resolve,
 };
 use std::{path::PathBuf, process::ExitCode, time::Instant};
@@ -146,23 +146,19 @@ fn run(cli: &Cli) -> Result<u8, String> {
         let discovered = Instant::now();
         let mut graph = resolve::build(&project);
         let resolved = Instant::now();
-        let mut findings = report::build(&project, &graph);
+        let mut findings = scoped_report(cli, &project, &graph, !cli.fix || cli.dry_run)?;
         if cli.fix {
-            filter_workspaces(&project, &mut findings, &cli.workspace)?;
             let plan = deadwood_cli::fix::plan_with(
                 &project,
                 &findings,
                 cli.allow_remove_files,
                 cli.verify_command.is_some(),
             )?;
-            if cli.dry_run {
-                findings.fixes = plan.actions;
-            } else {
+            if !cli.dry_run {
                 let backup = deadwood_cli::fix::apply(&plan, cli.verify_command.as_deref())?;
                 project = discover_project(cli)?;
                 graph = resolve::build(&project);
-                findings = report::build(&project, &graph);
-                findings.fixes = plan.actions;
+                findings = scoped_report(cli, &project, &graph, true)?;
                 if let Some(backup) = backup {
                     findings
                         .diagnostics
@@ -172,21 +168,8 @@ fn run(cli: &Cli) -> Result<u8, String> {
                         });
                 }
             }
+            findings.fixes = plan.actions;
         }
-        if cli.trace
-            || cli.trace_file.is_some()
-            || cli.trace_export.is_some()
-            || cli.trace_dependency.is_some()
-        {
-            findings.traces = output::traces(
-                &project,
-                &graph,
-                cli.trace_file.as_deref(),
-                cli.trace_export.as_deref(),
-                cli.trace_dependency.as_deref(),
-            );
-        }
-        filter_workspaces(&project, &mut findings, &cli.workspace)?;
         let code = if !findings.complete {
             2
         } else if findings.findings.iter().any(|f| match cli.fail_on {
@@ -220,6 +203,31 @@ fn run(cli: &Cli) -> Result<u8, String> {
         }
     }
 }
+fn scoped_report(
+    cli: &Cli,
+    project: &Project,
+    graph: &Graph,
+    with_traces: bool,
+) -> Result<Report, String> {
+    let mut findings = report::build(project, graph);
+    if with_traces
+        && (cli.trace
+            || cli.trace_file.is_some()
+            || cli.trace_export.is_some()
+            || cli.trace_dependency.is_some())
+    {
+        findings.traces = output::traces(
+            project,
+            graph,
+            cli.trace_file.as_deref(),
+            cli.trace_export.as_deref(),
+            cli.trace_dependency.as_deref(),
+        );
+    }
+    filter_workspaces(project, &mut findings, &cli.workspace)?;
+    Ok(findings)
+}
+
 fn filter_workspaces(
     project: &Project,
     report: &mut Report,
@@ -339,7 +347,7 @@ fn discover_project(cli: &Cli) -> Result<Project, String> {
 fn diagnostics(
     cli: &Cli,
     project: &Project,
-    graph: &deadwood_cli::model::Graph,
+    graph: &Graph,
     findings: &Report,
     start: Instant,
     discovered: Instant,
