@@ -341,11 +341,6 @@ fn apply_rules(project: &Project, findings: &mut Vec<Finding>) {
             _ => false,
         };
         if ignored
-            || project
-                .config
-                .ignore_issues
-                .get(&f.file)
-                .is_some_and(|types| types.is_empty() || types.contains(&f.kind))
             || project.config.ignore_issues.iter().any(|(p, types)| {
                 matches_pattern(&f.file, p) && (types.is_empty() || types.contains(&f.kind))
             })
@@ -353,17 +348,17 @@ fn apply_rules(project: &Project, findings: &mut Vec<Finding>) {
             return false;
         }
         if let Some(index) = file {
-            let source = &project.files[index].source;
-            let lines: Vec<_> = source.lines().collect();
-            let line = f.line.saturating_sub(1) as usize;
-            let previous = lines.get(line.wrapping_sub(1)).copied().unwrap_or("");
-            let current = lines.get(line).copied().unwrap_or("");
-            if [previous, current].iter().any(|l| {
-                l.contains("deadwood-ignore")
-                    && (l.contains(&f.kind) || !l.contains("deadwood-ignore:"))
+            let file = &project.files[index];
+            if file.suppressions.iter().any(|(row, kind)| {
+                (*row == f.line || *row + 1 == f.line) && kind.as_ref().is_none_or(|k| k == &f.kind)
             }) {
                 return false;
             }
+            if project.config.tags.is_empty() {
+                return true;
+            }
+            let lines: Vec<_> = file.source.lines().collect();
+            let line = f.line.saturating_sub(1) as usize;
             for tag in &project.config.tags {
                 let tag_name = tag.trim_start_matches(['-', '+', '@']);
                 let tagged = lines[..line.min(lines.len())]

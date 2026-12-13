@@ -141,8 +141,12 @@ Other settings include `strict`, `production`, `include`,
 `include_entry_exports`, `ignore_workspaces`, `lua_paths`, `plugins`,
 `features`, `all_features`, `no_default_features`, `go_tags`, `target`,
 and `compilers`. Unknown keys, invalid patterns, issue types and severities fail
-validation. Suppressions on a finding's line or the preceding line accept
-`deadwood-ignore` or `deadwood-ignore: unused_export`.
+validation. In `[ignore_issues]`, map a file path or glob to issue names.
+An empty list suppresses every issue for matching files.
+
+Start a comment with `deadwood-ignore` (all issues) or
+`deadwood-ignore: unused_export` (exact issue name). A directive applies to
+its own line and the next line. String literals do not count as comments.
 Tag filters use adjacent documentation tags, e.g. `/** @internal */`.
 
 ## Compiler-backed Go
