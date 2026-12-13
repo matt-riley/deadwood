@@ -248,6 +248,7 @@ pub struct Config {
 #[derive(Clone, Debug)]
 pub struct Project {
     pub stamp: u64,
+    pub config_input: Option<(PathBuf, u64)>,
     pub root: PathBuf,
     pub files: Vec<FileRecord>,
     pub manifest: Option<PackageManifest>,
@@ -354,6 +355,15 @@ pub struct Dropped {
 }
 
 impl Project {
+    pub fn is_current(&self) -> bool {
+        crate::cache::is_current(
+            &self.root,
+            self.config.cache.as_deref(),
+            self.stamp,
+            self.config_input.as_ref(),
+        )
+    }
+
     pub fn manifests(&self) -> impl Iterator<Item = &PackageManifest> {
         self.manifest.iter().chain(self.additional_manifests.iter())
     }

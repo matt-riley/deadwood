@@ -53,6 +53,32 @@ fn fix_preview_does_not_write_and_apply_preserves_side_effects() {
     );
 }
 #[test]
+fn edit_names_exclude_skipped_reexports() {
+    let f = Fixture::new(&[
+        ("package.json", r#"{"dependencies":{"pkg":"*"}}"#),
+        ("src/index.ts", "import './leaf';"),
+        (
+            "src/leaf.ts",
+            "export { skipped } from 'pkg';\nexport const removed=1;",
+        ),
+    ]);
+    let preview = run(&f, &["--fix", "--dry-run"]);
+    assert!(preview.status.success());
+    let preview: serde_json::Value = serde_json::from_slice(&preview.stdout).unwrap();
+    assert_eq!(preview["findings"].as_array().unwrap().len(), 2);
+    let o = run(&f, &["--fix"]);
+    assert!(o.status.success());
+    assert_eq!(
+        std::fs::read_to_string(f.path().join("src/leaf.ts")).unwrap(),
+        "export { skipped } from 'pkg';\nconst removed=1;"
+    );
+    let report: serde_json::Value = serde_json::from_slice(&o.stdout).unwrap();
+    let expected =
+        serde_json::json!([{"file":"src/leaf.ts", "action":"edit", "names":["removed"]}]);
+    assert_eq!(preview["fixes"], expected);
+    assert_eq!(report["fixes"], expected);
+}
+#[test]
 fn removing_files_requires_opt_in_and_backups_are_byte_exact() {
     let f = Fixture::new(&[
         ("package.json", "{}"),
@@ -103,6 +129,72 @@ fn failed_verification_rolls_back_all_changes() {
     assert_eq!(
         std::fs::read(f.path().join("package.json")).unwrap(),
         before
+    );
+}
+#[test]
+fn rollback_reports_all_conflicts_and_restores_independent_edits() {
+    let package = r#"{"dependencies":{"dead":"*"}}"#;
+    let f = Fixture::new(&[
+        ("package.json", package),
+        ("src/index.ts", "import './leaf'; import './other';"),
+        ("src/leaf.ts", "export const leaf=1;"),
+        ("src/other.ts", "export const other=2;"),
+    ]);
+    let o = run(
+        &f,
+        &[
+            "--fix",
+            "--verify-command",
+            "sh -c 'echo external > src/leaf.ts; echo external > src/other.ts; echo failed >&2; exit 1'",
+        ],
+    );
+    assert_eq!(o.status.code(), Some(2));
+    assert_eq!(
+        std::fs::read_to_string(f.path().join("package.json")).unwrap(),
+        package
+    );
+    let error = String::from_utf8_lossy(&o.stderr);
+    assert!(
+        error.contains("failed") && error.contains("backup:"),
+        "{error}"
+    );
+    for file in ["src/leaf.ts", "src/other.ts"] {
+        assert_eq!(
+            std::fs::read_to_string(f.path().join(file)).unwrap(),
+            "external\n"
+        );
+        assert!(
+            error.contains(&format!("{file} changed externally")),
+            "{error}"
+        );
+    }
+}
+#[cfg(unix)]
+#[test]
+fn rollback_restores_deleted_file_permissions() {
+    use std::os::unix::fs::PermissionsExt;
+    let f = Fixture::new(&[
+        ("package.json", "{}"),
+        ("src/index.ts", "console.log(1)"),
+        ("src/dead.ts", "console.log(2)"),
+    ]);
+    let path = f.path().join("src/dead.ts");
+    std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o700)).unwrap();
+    let o = run(
+        &f,
+        &[
+            "--fix",
+            "--allow-remove-files",
+            "--verify-command",
+            "test -f src/dead.ts",
+        ],
+    );
+    assert_eq!(o.status.code(), Some(2));
+    assert!(String::from_utf8_lossy(&o.stderr).contains("rolled back"));
+    assert_eq!(std::fs::read_to_string(&path).unwrap(), "console.log(2)");
+    assert_eq!(
+        std::fs::metadata(path).unwrap().permissions().mode() & 0o777,
+        0o700
     );
 }
 #[test]
@@ -185,6 +277,23 @@ fn catalogs_are_fixed_per_namespace_without_removing_used_dependencies() {
     assert!(d["catalogs"]["other"].get("same").is_none());
 }
 
+#[test]
+fn edit_names_exclude_feature_protected_dependencies() {
+    let f = Fixture::new(&[
+        (
+            "Cargo.toml",
+            "[package]\nname='probe'\nversion='0.1.0'\n[features]\nextra=['dep:protected']\n[dependencies]\nprotected={version='1', optional=true}\ndead='1'\n",
+        ),
+        ("src/main.rs", "fn main(){}"),
+    ]);
+    let o = run(&f, &["--fix", "--verify-command", "true"]);
+    assert!(o.status.success());
+    let manifest = std::fs::read_to_string(f.path().join("Cargo.toml")).unwrap();
+    assert!(manifest.contains("protected={"));
+    assert!(!manifest.contains("dead"));
+    let report: serde_json::Value = serde_json::from_slice(&o.stdout).unwrap();
+    assert_eq!(report["fixes"][0]["names"], serde_json::json!(["dead"]));
+}
 #[test]
 fn native_dependency_fixes_are_gated_by_explicit_verification() {
     for (manifest, content, source, code, name) in [

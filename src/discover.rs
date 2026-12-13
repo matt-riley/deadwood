@@ -32,11 +32,11 @@ pub fn discover_with(
         input
     };
     let root = project_root(&scan_root);
-    let mut config = load_config(&root, config_path, include_tests)?;
+    let (mut config, config_input) = load_config(&root, config_path, include_tests)?;
     configure(&mut config);
     config.production |= config.strict;
     validate_config(&config)?;
-    let stamp = crate::cache::snapshot_with(&root, config.cache.as_deref());
+    let (stamp, mut unreadable) = crate::cache::snapshot_inputs(&root, config.cache.as_deref());
     let (manifest, additional_manifests) = load_manifests(&root, &config)?;
     let candidates = collect_candidates(&scan_root, &root, &config)?;
     let results: Vec<_> = candidates
@@ -110,16 +110,21 @@ pub fn discover_with(
         })
         .collect::<Vec<Result<_, String>>>();
     let mut files = Vec::new();
-    let mut diagnostics = Vec::new();
     for result in results {
         match result {
             Ok(file) => files.push(file),
-            Err(message) => diagnostics.push(Diagnostic {
-                kind: "unreadable_file".into(),
-                message,
-            }),
+            Err(message) => unreadable.push(message),
         }
     }
+    unreadable.sort();
+    unreadable.dedup();
+    let mut diagnostics: Vec<_> = unreadable
+        .into_iter()
+        .map(|message| Diagnostic {
+            kind: "unreadable_file".into(),
+            message,
+        })
+        .collect();
     files.retain(|f| {
         (!config.production || !f.is_test)
             && selected(&f.display_path, &config.project)
@@ -141,6 +146,7 @@ pub fn discover_with(
     }
     let mut project = Project {
         stamp,
+        config_input,
         root,
         files,
         manifest,
@@ -448,15 +454,20 @@ fn load_config(
     root: &Path,
     config_path: Option<&Path>,
     include_tests: bool,
-) -> Result<Config, String> {
+) -> Result<(Config, Option<(PathBuf, u64)>), String> {
     let path = config_path
         .map(PathBuf::from)
         .unwrap_or_else(|| root.join("deadwood.toml"));
     if config_path.is_some() && !path.is_file() {
         return Err(format!("configuration file not found: {}", path.display()));
     }
+    let mut config_input = None;
     let mut config = if path.exists() {
         let text = fs::read_to_string(&path).map_err(|e| e.to_string())?;
+        config_input = Some((
+            std::path::absolute(&path).map_err(|e| e.to_string())?,
+            crate::cache::hash(&text.as_bytes()),
+        ));
         let value: toml::Value =
             toml::from_str(&text).map_err(|e| format!("invalid {}: {e}", path.display()))?;
         let explicit_tests = value.get("include_tests").is_some();
@@ -474,7 +485,7 @@ fn load_config(
         }
     };
     config.include_tests |= include_tests;
-    Ok(config)
+    Ok((config, config_input))
 }
 fn validate_config(config: &Config) -> Result<(), String> {
     for pattern in config
@@ -483,6 +494,12 @@ fn validate_config(config: &Config) -> Result<(), String> {
         .chain(&config.project)
         .chain(&config.exclude)
         .chain(config.workspaces.keys())
+        .chain(
+            config
+                .workspaces
+                .values()
+                .flat_map(|w| w.entries.iter().chain(&w.project).chain(&w.exclude)),
+        )
         .chain(config.ignore_issues.keys())
     {
         GlobBuilder::new(pattern.strip_prefix('!').unwrap_or(pattern))
@@ -494,12 +511,6 @@ fn validate_config(config: &Config) -> Result<(), String> {
         .keys()
         .chain(&config.include)
         .chain(config.ignore_issues.values().flatten())
-        .chain(
-            config
-                .workspaces
-                .values()
-                .flat_map(|w| w.entries.iter().chain(&w.project).chain(&w.exclude)),
-        )
     {
         if !crate::report::ISSUE_TYPES.contains(&kind.as_str()) {
             return Err(format!("unknown issue type: {kind}"));

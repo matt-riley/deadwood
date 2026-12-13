@@ -305,9 +305,7 @@ pub fn analyze(project: &Project, graph: &mut Graph) {
                 return Err("Go declaration does not map to the analyzed source".into());
             }
         }
-        if crate::cache::snapshot_with(&project.root, project.config.cache.as_deref())
-            != project.stamp
-        {
+        if !project.is_current() {
             return Err(
                 "project changed during Go compiler analysis; rerun before trusting it".into(),
             );
