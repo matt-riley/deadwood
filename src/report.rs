@@ -311,7 +311,14 @@ fn apply_rules(project: &Project, findings: &mut Vec<Finding>) {
         }
         f.severity = if rule == Rule::Warn { "warn" } else { "error" }.into();
         let file = project.files.iter().position(|r| r.display_path == f.file);
-        let workspace = file.and_then(|i| project.workspace(i));
+        let owner = match file {
+            Some(i) => project.owner(i),
+            None => {
+                let path = project.root.join(&f.file);
+                project.manifests().find(|m| m.path == path)
+            }
+        };
+        let workspace = owner.and_then(|m| project.workspace_for(m));
         let ignored = match f.kind.as_str() {
             "unused_dependency"
             | "unused_dev_dependency"
@@ -369,7 +376,8 @@ fn apply_rules(project: &Project, findings: &mut Vec<Finding>) {
                             || l.trim().starts_with('*')
                             || l.trim().starts_with('/')
                     })
-                    .any(|l| l.contains(&format!("@{tag_name}")));
+                    .flat_map(|l| l.split_whitespace())
+                    .any(|word| word.trim_matches(['/', '*']).strip_prefix('@') == Some(tag_name));
                 if tag.starts_with('-') && tagged || !tag.starts_with('-') && !tagged {
                     return false;
                 }

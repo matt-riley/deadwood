@@ -151,30 +151,15 @@ pub fn discover_with(
     project.files = std::mem::take(&mut project.files)
         .into_iter()
         .filter(|f| {
-            let mut scopes: Vec<_> = project
-                .config
-                .workspaces
-                .iter()
-                .filter(|(pattern, _)| {
-                    let dir = Path::new(&f.display_path).parent().unwrap_or(Path::new(""));
-                    dir.ancestors()
-                        .any(|p| matches_pattern(&p.to_string_lossy(), pattern))
-                })
-                .collect();
-            scopes.sort_by_key(|(pattern, _)| pattern.len());
-            scopes.last().is_none_or(|(pattern, cfg)| {
-                let dir = project
-                    .manifests()
-                    .filter_map(|m| m.path.parent())
-                    .filter_map(|p| p.strip_prefix(&project.root).ok())
-                    .find(|p| matches_pattern(&p.to_string_lossy(), pattern));
-                let relative = dir
-                    .and_then(|dir| Path::new(&f.display_path).strip_prefix(dir).ok())
-                    .unwrap_or(Path::new(&f.display_path))
-                    .to_string_lossy();
-                selected(&relative, &cfg.project)
-                    && !cfg.exclude.iter().any(|p| matches_pattern(&relative, p))
-            })
+            let Some(owner) = project.owner_for(f) else {
+                return true;
+            };
+            let Some(cfg) = project.workspace_for(owner) else {
+                return true;
+            };
+            let relative = relative_display(owner.path.parent().unwrap_or(&project.root), &f.path);
+            selected(&relative, &cfg.project)
+                && !cfg.exclude.iter().any(|p| matches_pattern(&relative, p))
         })
         .collect();
     Ok(project)
@@ -203,15 +188,8 @@ pub fn roots(project: &Project) -> (Vec<Root>, Vec<Diagnostic>) {
             .unwrap_or(dir)
             .to_string_lossy()
             .replace('\\', "/");
-        let ws_name = if relative.is_empty() { "." } else { &relative };
-        let workspace = project
-            .config
-            .workspaces
-            .iter()
-            .filter(|(p, _)| matches_pattern(ws_name, p))
-            .max_by_key(|(p, _)| p.len())
-            .map(|(_, c)| c);
-        let entries = workspace
+        let entries = project
+            .workspace_for(manifest)
             .filter(|c| !c.entries.is_empty())
             .map(|c| &c.entries)
             .unwrap_or(&manifest.entries);
@@ -516,6 +494,12 @@ fn validate_config(config: &Config) -> Result<(), String> {
         .keys()
         .chain(&config.include)
         .chain(config.ignore_issues.values().flatten())
+        .chain(
+            config
+                .workspaces
+                .values()
+                .flat_map(|w| w.entries.iter().chain(&w.project).chain(&w.exclude)),
+        )
     {
         if !crate::report::ISSUE_TYPES.contains(&kind.as_str()) {
             return Err(format!("unknown issue type: {kind}"));
