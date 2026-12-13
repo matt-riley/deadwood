@@ -38,6 +38,31 @@ fn fixture() -> Fixture {
     ])
 }
 #[test]
+fn json_budget_preserves_the_verdict_or_fails_before_fixing() {
+    let f = fixture();
+    let o = cli(&f, &["--max-tokens", "1", "--fix"]);
+    assert_eq!(o.status.code(), Some(2));
+    assert!(String::from_utf8_lossy(&o.stderr).contains("--max-tokens"));
+    assert!(!f.path().join(".deadwood-backup").exists());
+    for limit in [20, 100, 150, 4000] {
+        let o = cli(&f, &["--max-tokens", &limit.to_string()]);
+        assert_eq!(o.status.code(), Some(1));
+        assert!(o.stdout.trim_ascii_end().len() <= limit * 4);
+        let d = doc(&o);
+        assert_eq!(d["complete"], true);
+        assert_eq!(d["ok"], false);
+        let shown = d["findings"].as_array().map_or(0, Vec::len);
+        assert_eq!(
+            shown as u64 + d["dropped"]["not_shown"].as_u64().unwrap(),
+            2
+        );
+    }
+    assert_eq!(
+        cli(&f, &["--format", "compact"]).stdout,
+        cli(&f, &["--format", "text"]).stdout
+    );
+}
+#[test]
 fn filters_and_severity_are_independent_of_confidence() {
     let f = fixture();
     let o = cli(
@@ -103,6 +128,19 @@ fn missing_entries_are_incomplete_and_invalid_config_is_an_error() {
     assert_eq!(o.status.code(), Some(2));
 }
 #[test]
+fn invalid_workspace_globs_are_configuration_errors() {
+    let f = fixture();
+    for key in ["entries", "project", "exclude"] {
+        f.write(
+            "deadwood.toml",
+            &format!("[workspaces.'packages/*']\n{key}=['src/[']"),
+        );
+        let o = cli(&f, &[]);
+        assert_eq!(o.status.code(), Some(2), "{key}");
+        assert!(String::from_utf8_lossy(&o.stderr).contains("invalid pattern src/["));
+    }
+}
+#[test]
 fn ignore_issues_checks_paths_and_issue_names_separately() {
     let f = fixture();
     for path in ["src/leaf.ts", "src/*.ts"] {
@@ -128,19 +166,6 @@ fn ignore_issues_checks_paths_and_issue_names_separately() {
         ("'src/leaf.ts'=['typo']", "unknown issue type: typo"),
         ("'src/['=[]", "invalid pattern"),
     ] {
-fn invalid_workspace_globs_are_configuration_errors() {
-    let f = fixture();
-    for key in ["entries", "project", "exclude"] {
-        f.write(
-            "deadwood.toml",
-            &format!("[workspaces.'packages/*']\n{key}=['src/[']"),
-        );
-        let o = cli(&f, &[]);
-        assert_eq!(o.status.code(), Some(2), "{key}");
-        assert!(String::from_utf8_lossy(&o.stderr).contains("invalid pattern src/["));
-    }
-}
-#[test]
         f.write("deadwood.toml", &format!("[ignore_issues]\n{rule}"));
         let o = cli(&f, &[]);
         assert_eq!(o.status.code(), Some(2));
@@ -179,31 +204,6 @@ export const adjacent = 5;
     }
 }
 #[test]
-fn workspace_fixes_and_traces_stay_scoped_across_rescan() {
-    let f = Fixture::new(&[
-        ("package.json", r#"{"workspaces":["packages/*"]}"#),
-        (
-            "packages/a/package.json",
-            r#"{"name":"a","dependencies":{"old":"*"}}"#,
-        ),
-        ("packages/a/src/index.ts", "console.log('a')"),
-        (
-            "packages/b/package.json",
-            r#"{"name":"b","dependencies":{"keep":"*"}}"#,
-        ),
-        ("packages/b/src/index.ts", "console.log('b')"),
-    ]);
-    for dry in [true, false] {
-        let mut args = vec!["--fix", "--workspace", "a", "--trace"];
-        if dry {
-            args.push("--dry-run");
-        }
-        let o = cli(&f, &args);
-        let d = doc(&o);
-        assert_eq!(o.status.code(), Some(i32::from(dry)));
-        assert_eq!(d["fixes"].as_array().unwrap().len(), 1);
-        assert_eq!(d["fixes"][0]["file"], "packages/a/package.json");
-        assert_eq!(d["summary"]["unused_dependencies"], usize::from(dry));
 fn tag_filters_match_whole_documentation_tags() {
     let f = fixture();
     f.write(
@@ -261,6 +261,31 @@ fn workspace_dependency_ignores_cover_manifests_and_sources_without_leaking() {
     assert_eq!(findings[0]["name"], "old");
 }
 #[test]
+fn workspace_fixes_and_traces_stay_scoped_across_rescan() {
+    let f = Fixture::new(&[
+        ("package.json", r#"{"workspaces":["packages/*"]}"#),
+        (
+            "packages/a/package.json",
+            r#"{"name":"a","dependencies":{"old":"*"}}"#,
+        ),
+        ("packages/a/src/index.ts", "console.log('a')"),
+        (
+            "packages/b/package.json",
+            r#"{"name":"b","dependencies":{"keep":"*"}}"#,
+        ),
+        ("packages/b/src/index.ts", "console.log('b')"),
+    ]);
+    for dry in [true, false] {
+        let mut args = vec!["--fix", "--workspace", "a", "--trace"];
+        if dry {
+            args.push("--dry-run");
+        }
+        let o = cli(&f, &args);
+        let d = doc(&o);
+        assert_eq!(o.status.code(), Some(i32::from(dry)));
+        assert_eq!(d["fixes"].as_array().unwrap().len(), 1);
+        assert_eq!(d["fixes"][0]["file"], "packages/a/package.json");
+        assert_eq!(d["summary"]["unused_dependencies"], usize::from(dry));
         let traces = d["traces"].as_array().unwrap();
         assert!(!traces.is_empty());
         assert!(

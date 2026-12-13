@@ -407,37 +407,47 @@ fn output_diagnostic(d: &Diagnostic) -> OutputDiagnostic {
     }
 }
 pub fn render_json(mut report: Report, max_tokens: usize) -> String {
-    if max_tokens == 0 {
-        return serde_json::to_string(&report).expect("report is serializable");
+    // Drop a batch at a time, then recheck the envelope (count digits and optional fields).
+    fn trim<T: serde::Serialize>(items: &mut Vec<T>, mut excess: usize) -> usize {
+        let before = items.len();
+        while excess > 0
+            && let Some(item) = items.pop()
+        {
+            let bytes = serde_json::to_string(&item)
+                .expect("serializable item")
+                .len();
+            excess = excess.saturating_sub(bytes + usize::from(!items.is_empty()));
+        }
+        before - items.len()
     }
 
+    let budget = max_tokens.saturating_mul(4);
     loop {
         let encoded = serde_json::to_string(&report).expect("report is serializable");
-        if encoded.len().div_ceil(4) <= max_tokens
-            || report.findings.is_empty()
-                && report.traces.is_empty()
-                && report.diagnostics.is_empty()
-        {
-            if encoded.len().div_ceil(4) <= max_tokens {
-                return encoded;
-            }
+        if max_tokens == 0 || encoded.len() <= budget {
+            return encoded;
+        }
+        let excess = encoded.len() - budget;
+        if !report.findings.is_empty() {
+            let removed = trim(&mut report.findings, excess);
+            report.dropped.not_shown = report.dropped.not_shown.saturating_add(removed);
+        } else if !report.traces.is_empty() {
+            trim(&mut report.traces, excess);
+        } else if !report.diagnostics.is_empty() {
+            trim(&mut report.diagnostics, excess);
+        } else {
             let minimal = json!({
                 "v": report.v,
                 "ok": report.ok,
                 "complete": report.complete,
-                "dropped": {"not_shown": report.dropped.not_shown + report.findings.len()}
+                "dropped": report.dropped
             })
             .to_string();
-            return if minimal.len().div_ceil(4) <= max_tokens {
+            return if minimal.len() <= budget {
                 minimal
             } else {
-                "{}".to_string()
+                "{}".into()
             };
-        }
-        if report.findings.pop().is_some() {
-            report.dropped.not_shown += 1;
-        } else if report.traces.pop().is_none() {
-            report.diagnostics.pop();
         }
     }
 }
