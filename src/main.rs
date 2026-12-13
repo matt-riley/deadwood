@@ -130,17 +130,15 @@ fn main() -> ExitCode {
     }
 }
 fn run(cli: &Cli) -> Result<u8, String> {
+    // Even the minimal v1 verdict can take 80 bytes with a 64-bit dropped count.
+    if matches!(cli.format, Format::Json)
+        && cli.reporter.is_none()
+        && (1..20).contains(&cli.max_tokens)
+    {
+        return Err("--max-tokens must be 0 (unlimited) or at least 20 for JSON".into());
+    }
     let mut count = 0;
-    let input = std::fs::canonicalize(&cli.path).map_err(|e| e.to_string())?;
-    let watch_root = discover::project_root(if input.is_file() {
-        input.parent().unwrap()
-    } else {
-        &input
-    });
     loop {
-        let stamp = cli.watch.then(|| {
-            deadwood_cli::cache::snapshot_with(&watch_root, cli.cache_location.as_deref())
-        });
         let start = Instant::now();
         let mut project = discover_project(cli)?;
         let discovered = Instant::now();
@@ -195,9 +193,7 @@ fn run(cli: &Cli) -> Result<u8, String> {
         }
         loop {
             std::thread::sleep(std::time::Duration::from_millis(cli.watch_interval.max(10)));
-            let next =
-                deadwood_cli::cache::snapshot_with(&project.root, cli.cache_location.as_deref());
-            if stamp != Some(next) {
+            if !project.is_current() {
                 break;
             }
         }
@@ -325,7 +321,7 @@ fn discover_project(cli: &Cli) -> Result<Project, String> {
         if cli.target.is_some() {
             c.target = cli.target.clone();
         }
-        if cli.cache || cli.cache_location.is_some() {
+        if !cli.dry_run && (cli.cache || cli.cache_location.is_some()) {
             c.cache = Some(
                 cli.cache_location
                     .clone()

@@ -38,7 +38,7 @@ Workspace selectors accept package names, directory globs and negation
 
 ### Output and exit codes
 
-Formats: `json`, `text`, `compact` (concise text), `markdown`, `sarif`
+Formats: `json`, `text`, `compact` (alias for `text`), `markdown`, `sarif`
 and `github-actions`. JSON includes `v`, `complete`, `ok`, `summary`,
 `findings`, `diagnostics`, `dropped`, and optional `traces`/`fixes`.
 Confidence describes certainty; severity controls the configured verdict.
@@ -52,7 +52,10 @@ Confidence describes certainty; severity controls the configured verdict.
 
 `--fail-on none` does not turn incomplete analysis into a success. Ordinary
 unresolved references remain findings; fixes reject them even when filtered out.
-JSON defaults to `--max-tokens 4000`; withheld findings are counted.
+JSON defaults to `--max-tokens 4000` (estimated at four bytes per token).
+Use `0` for unlimited output. Limits from 1 to 19 are rejected before fixes
+run. When the full report cannot fit, the minimum response keeps `v`,
+`complete`, `ok` and the withheld finding count (`dropped.not_shown`).
 `--trace` includes all available file/export/dependency reference traces;
 the targeted flags above narrow them. Traces are static reference citations,
 not runtime execution traces.
@@ -76,8 +79,10 @@ and pnpm catalog entries/references. Dependency usage is package-owned and
 restricted to reachable files, not every import found anywhere in the tree.
 
 Literal `import.meta.glob`, worker URL and Rust include paths create source
-edges. Nonliteral module references produce incomplete-analysis diagnostics
-instead of unsafe deletion candidates. Go test harnesses, exported receiver
+edges. Nonliteral module or worker paths produce incomplete-analysis
+diagnostics instead of unsafe deletion candidates. A dynamic import with a
+literal path keeps the target's exports because consumers can access the
+whole namespace. Named re-exports keep the source binding they require. Go test harnesses, exported receiver
 methods, Rust trait implementations/tests and LÖVE callbacks are conservatively
 preserved.
 
@@ -232,15 +237,17 @@ blindly deleted.
 The planner rejects incomplete/unresolved analysis, stale snapshots, symlinks
 and escaped paths. Apply creates byte-exact backups under
 `.deadwood-backup/<run>/`, writes atomically, verifies when requested and
-rescans. Failed writes/verification roll back planned edits; concurrent external
-changes prevent rollback overwrite and leave the backup available. Arbitrary
+rescans. If a write or verification fails, rollback restores contents and permissions
+for uncontested files. It leaves concurrent edits alone and reports conflicts
+with the backup path. Arbitrary
 side effects of your verification command are outside that transaction.
-`--dry-run` writes nothing.
+`--dry-run` skips cache writes as well as file edits.
 
 The content-aware parse cache defaults to `.deadwood-cache`, or use
 `--cache-location`. Discovery and the graph are rebuilt on every run.
-Watch mode polls content changes, including configuration, manifests and
-created/deleted files; each run emits a fresh report.
+Watch mode polls content changes, including external `--config` files,
+manifests and created/deleted files. Unreadable inputs make analysis
+incomplete and block fixes.
 
 ## Parity boundaries
 
@@ -275,8 +282,8 @@ target/release/deadwood . --semantic-go --fail-on high
 ```
 
 `.pi/verify/SKILL.md` is the verification recipe: how to drive the real CLI
-against a throwaway project, what to observe for each feature, and what is
-known broken.
+against a throwaway project, what to observe for each feature, and its
+coverage limits.
 
 `tests/fixtures/knip-ts` compares findings with pinned Knip `6.41.0`;
 any mismatch fails the test. Node.js/npm are required for that comparison.

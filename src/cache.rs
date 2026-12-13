@@ -6,7 +6,7 @@ use std::{
     hash::{Hash, Hasher},
     path::Path,
 };
-const VERSION: u32 = 4;
+const VERSION: u32 = 5;
 #[derive(Serialize, Deserialize)]
 struct Cached {
     version: u32,
@@ -56,7 +56,7 @@ pub fn parse(
     }
     record
 }
-fn hash(value: &impl Hash) -> u64 {
+pub(crate) fn hash(value: &impl Hash) -> u64 {
     let mut h = DefaultHasher::new();
     value.hash(&mut h);
     h.finish()
@@ -65,13 +65,27 @@ pub fn snapshot(root: &Path) -> u64 {
     snapshot_with(root, None)
 }
 pub fn snapshot_with(root: &Path, cache: Option<&Path>) -> u64 {
-    let excluded = cache.map(|p| p.to_path_buf());
+    snapshot_inputs(root, cache).0
+}
+pub(crate) fn is_current(
+    root: &Path,
+    cache: Option<&Path>,
+    stamp: u64,
+    config: Option<&(std::path::PathBuf, u64)>,
+) -> bool {
+    config
+        .is_none_or(|(path, expected)| fs::read(path).is_ok_and(|bytes| hash(&bytes) == *expected))
+        && snapshot_with(root, cache) == stamp
+}
+
+pub(crate) fn snapshot_inputs(root: &Path, cache: Option<&Path>) -> (u64, Vec<String>) {
+    let excluded = cache.and_then(|path| path.canonicalize().ok());
     let mut walker = ignore::WalkBuilder::new(root);
     walker
         .hidden(false)
         .git_ignore(false)
         .filter_entry(move |e| {
-            !excluded.as_ref().is_some_and(|p| e.path().starts_with(p))
+            excluded.as_deref() != Some(e.path())
                 && !matches!(
                     e.file_name().to_str(),
                     Some(
@@ -89,15 +103,18 @@ pub fn snapshot_with(root: &Path, cache: Option<&Path>) -> u64 {
                 )
         });
     let mut items = Vec::new();
-    for e in walker
-        .build()
-        .flatten()
-        .filter(|e| e.file_type().is_some_and(|t| t.is_file()))
-    {
-        if let Ok(bytes) = fs::read(e.path()) {
-            items.push((e.path().to_path_buf(), hash(&bytes)));
+    let mut errors = Vec::new();
+    for entry in walker.build() {
+        match entry {
+            Ok(e) if e.file_type().is_some_and(|t| t.is_file()) => match fs::read(e.path()) {
+                Ok(bytes) => items.push((e.into_path(), hash(&bytes))),
+                Err(err) => errors.push(format!("{}: {err}", e.path().display())),
+            },
+            Ok(_) => (),
+            Err(err) => errors.push(err.to_string()),
         }
     }
     items.sort_by(|a, b| a.0.cmp(&b.0));
-    hash(&items)
+    errors.sort();
+    (hash(&(items, &errors)), errors)
 }

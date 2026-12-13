@@ -50,6 +50,31 @@ fn test_harnesses_and_trait_contracts_are_not_dead_symbols() {
     assert!(!has(&r, "unused_symbol", "check"));
 }
 #[test]
+fn qualified_calls_link_sibling_modules_without_a_use_statement() {
+    let f = Fixture::new(&[
+        (
+            "Cargo.toml",
+            "[package]\nname='probe'\nversion='0.1.0'\nedition='2024'",
+        ),
+        (
+            "src/main.rs",
+            "mod app; mod cache; fn root(){} fn main(){app::run()}",
+        ),
+        (
+            "src/app.rs",
+            "pub fn run(){crate::root(); crate::cache::check();}",
+        ),
+        (
+            "src/cache.rs",
+            "pub(crate) fn check(){}\npub(crate) fn spare(){}",
+        ),
+    ]);
+    let r = f.report();
+    assert!(r.complete && r.summary.unresolved == 0);
+    assert!(has(&r, "unused_symbol", "spare"));
+    assert!(!has(&r, "unused_symbol", "check"));
+}
+#[test]
 fn missing_rust_modules_are_unresolved_even_when_the_name_is_declared() {
     let f = Fixture::new(&[
         (

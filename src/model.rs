@@ -248,6 +248,7 @@ pub struct Config {
 #[derive(Clone, Debug)]
 pub struct Project {
     pub stamp: u64,
+    pub config_input: Option<(PathBuf, u64)>,
     pub root: PathBuf,
     pub files: Vec<FileRecord>,
     pub manifest: Option<PackageManifest>,
@@ -354,12 +355,24 @@ pub struct Dropped {
 }
 
 impl Project {
+    pub fn is_current(&self) -> bool {
+        crate::cache::is_current(
+            &self.root,
+            self.config.cache.as_deref(),
+            self.stamp,
+            self.config_input.as_ref(),
+        )
+    }
+
     pub fn manifests(&self) -> impl Iterator<Item = &PackageManifest> {
         self.manifest.iter().chain(self.additional_manifests.iter())
     }
 
     pub fn owner(&self, file: usize) -> Option<&PackageManifest> {
-        let record = &self.files[file];
+        self.owner_for(&self.files[file])
+    }
+
+    pub(crate) fn owner_for(&self, record: &FileRecord) -> Option<&PackageManifest> {
         self.manifests()
             .filter(|m| {
                 m.matches(record.language)
@@ -372,12 +385,11 @@ impl Project {
     }
 
     pub fn workspace(&self, file: usize) -> Option<&WorkspaceConfig> {
-        let dir = self
-            .owner(file)?
-            .path
-            .parent()?
-            .strip_prefix(&self.root)
-            .ok()?;
+        self.workspace_for(self.owner(file)?)
+    }
+
+    pub(crate) fn workspace_for(&self, manifest: &PackageManifest) -> Option<&WorkspaceConfig> {
+        let dir = manifest.path.parent()?.strip_prefix(&self.root).ok()?;
         let name = if dir.as_os_str().is_empty() {
             ".".to_string()
         } else {

@@ -249,12 +249,19 @@ pub fn go_enabled(file: &FileRecord, config: &Config) -> bool {
         .collect();
     let atom = |s: &str| Some(tags.contains(s) || s == "unix" && os != "windows" && os != "plan9");
     let stem = Path::new(&file.display_path)
-        .file_stem()
+        .file_prefix()
         .unwrap_or_default()
         .to_string_lossy();
     let stem = stem.strip_suffix("_test").unwrap_or(&stem);
-    for suffix in stem.split('_').rev().take(2) {
+    if let Some((prefix, suffix)) = stem.rsplit_once('_') {
         if (GO_OS.contains(&suffix) || GO_ARCH.contains(&suffix)) && !tags.contains(suffix) {
+            return false;
+        }
+        if GO_ARCH.contains(&suffix)
+            && let Some((_, os)) = prefix.rsplit_once('_')
+            && GO_OS.contains(&os)
+            && !tags.contains(os)
+        {
             return false;
         }
     }
@@ -300,6 +307,9 @@ pub fn rust_source(source: &str, config: &Config) -> String {
         let children: Vec<_> = node.named_children(&mut cursor).collect();
         let mut exclude = false;
         for child in children {
+            if matches!(child.kind(), "line_comment" | "block_comment") {
+                continue;
+            }
             if matches!(child.kind(), "attribute_item" | "inner_attribute_item") {
                 let raw = child
                     .named_child(0)

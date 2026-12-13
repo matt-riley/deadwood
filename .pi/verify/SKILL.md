@@ -102,8 +102,8 @@ assume without re-running.
 | File suppressions | Add `[ignore_issues]` with `"src/dead.ts" = ["unused_file"]` to the fixture config | 11 findings, 3 unused files; replacing `unused_file` with an unknown issue exits 2 | fresh fixture copy |
 | Rules: severity and suppression | drive below | `[rules] unused_export = "warn"` prints `severity: warn` and keeps exit 0 under the default `--fail-on error`; `= "error"` exits 1; `unused_file = "off"` drops the finding | none |
 | Reporters | `--format json\|text\|compact\|markdown\|sarif\|github-actions` | text: `unlisted_dependency src/extra_mod.rs:1 missing_crate [high]` (the bracket is **confidence**, not severity, `src/report.rs:447`); markdown starts `\| Rule \| File \| Name \| Severity \|`; SARIF `2.1.0` with 12 results; github-actions `::error file=…,line=…,title=…` | none |
-| — `compact` | `--format compact` | **identical to `text`**: `Format::Text \| Format::Compact` share one renderer (`src/main.rs:395`), verified byte-identical | none |
-| Token budget | `--max-tokens 4000\|300\|100` | `dropped.not_shown` grows as findings are suppressed by the budget: 12 findings / 0 dropped at the default 4000, 4 / 8 at 300, 0 / 12 at 100 | none |
+| — `compact` | `--format compact` | **identical to `text`**: `Format::Text \| Format::Compact` share one renderer (`src/main.rs`, `present`); `compact` is a documented alias | none |
+| Token budget | `--max-tokens 4000\|300\|100` | `dropped.not_shown` grows as findings are suppressed by the budget: 12 findings / 0 dropped at the default 4000, 4 / 8 at 300, 0 / 12 at 100; 20 keeps the verdict and count, 1 exits 2 before writes, 0 is unlimited | none |
 | Traces | `--trace-file`, `--trace-export`, `--trace-dependency`, `--trace` | `traces[]` with `references`: `--trace-file src/leaf.ts` gives 3 traces (`src/index.ts`, `src/leaf.test.ts`); `--trace-export used` 1; `--trace-dependency unused-dep` 1; `--trace` 21 | none |
 | Scope: tests | `--exclude-tests`; `--include-tests`; `--production` | baseline `roots 5`, `files 15`; `--exclude-tests` roots 4; `--production` roots 4 and files 14 (test file dropped) | none |
 | Scope: workspaces | workspace scratch (`-W` is `--workspace`): `--strict`; `--strict -W a`; `--strict -W '!packages/a'` | `--strict` surfaces `unlisted_dependency shared`, `unused_dependency shared` and `packages/b`'s dead file; `-W a` leaves only `packages/a`'s finding; the `!` form leaves only `packages/b`'s | none |
@@ -179,12 +179,8 @@ drive and any `--watch` process — a watch drive started without
 repository or user configuration. Keep the JSON reports you asserted on, the
 doctor output and the recorded revision as evidence.
 
-## Known broken, and what this recipe does not cover
+## Coverage limits
 
-- **`--format compact` is a synonym for `text`**, byte-identical output
-  (`src/main.rs:395`). Either it is kept deliberately or the distinct compact
-  renderer was never wired up; the recipe cannot tell which, so it must not
-  claim the two differ.
 - `.gitignore` is honoured only inside a git work tree: a copied project
   without `.git` ignores its `.gitignore` (measured). Verify gitignore
   behaviour in a git work tree or not at all.

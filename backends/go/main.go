@@ -13,6 +13,7 @@ import (
 	"os/exec"
 	"path/filepath"
 	"runtime"
+	"slices"
 	"sort"
 	"strconv"
 	"strings"
@@ -536,7 +537,10 @@ func (b *builder) collectPackages(loaded []*packages.Package, req Request) {
 		}
 		merged[pid] = pkg
 		library := p.Name != "main" && !mainModules[moduleKey(p)]
-		if p.Name == "main" || library {
+		// A configured file runs its package initializers, even with no declarations.
+		if p.Name == "main" || library || slices.ContainsFunc(pkg.Files, func(file string) bool {
+			return slices.Contains(req.Entries, file)
+		}) {
 			b.seed(pid, "package initialization")
 		}
 		b.rootsFor(p, req, library)

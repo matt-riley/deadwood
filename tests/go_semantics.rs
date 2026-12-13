@@ -62,6 +62,24 @@ func main(){shadowed:=func(){};shadowed(); A{}.ping(); _=B{}}
     assert!(json["analysis"][0]["declarations"].as_u64().unwrap() > 0);
 }
 #[test]
+fn configured_go_entry_roots_its_package_and_initializers() {
+    let f = Fixture::new(&[
+        ("go.mod", "module example.test/probe\ngo 1.26\n"),
+        ("main.go", "package main\nfunc main(){}"),
+        ("plugin/start.go", "package plugin\nfunc Run(){}"),
+        ("plugin/init.go", "package plugin\nfunc init(){start()}"),
+        ("plugin/helper.go", "package plugin\nfunc start(){}"),
+        ("other/dead.go", "package other\nfunc dead(){}"),
+    ]);
+    let (_, _, r) = analyze(&f, |c| {
+        c.entries = vec!["main.go".into(), "plugin/start.go".into()]
+    });
+    assert_eq!(r.summary.unused_files, 1, "{:?}", r.findings);
+    assert!(has(&r, "unused_file", "other/dead.go"));
+    assert!(!has(&r, "unused_symbol", "start"));
+    assert!(!has(&r, "unused_symbol", "Run"));
+}
+#[test]
 fn actual_go_build_profiles_exclude_inactive_files_and_tests() {
     let f = Fixture::new(&[
         ("go.mod", "module example.test/probe\ngo 1.26\n"),

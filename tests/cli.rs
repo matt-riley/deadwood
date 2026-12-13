@@ -38,6 +38,31 @@ fn fixture() -> Fixture {
     ])
 }
 #[test]
+fn json_budget_preserves_the_verdict_or_fails_before_fixing() {
+    let f = fixture();
+    let o = cli(&f, &["--max-tokens", "1", "--fix"]);
+    assert_eq!(o.status.code(), Some(2));
+    assert!(String::from_utf8_lossy(&o.stderr).contains("--max-tokens"));
+    assert!(!f.path().join(".deadwood-backup").exists());
+    for limit in [20, 100, 150, 4000] {
+        let o = cli(&f, &["--max-tokens", &limit.to_string()]);
+        assert_eq!(o.status.code(), Some(1));
+        assert!(o.stdout.trim_ascii_end().len() <= limit * 4);
+        let d = doc(&o);
+        assert_eq!(d["complete"], true);
+        assert_eq!(d["ok"], false);
+        let shown = d["findings"].as_array().map_or(0, Vec::len);
+        assert_eq!(
+            shown as u64 + d["dropped"]["not_shown"].as_u64().unwrap(),
+            2
+        );
+    }
+    assert_eq!(
+        cli(&f, &["--format", "compact"]).stdout,
+        cli(&f, &["--format", "text"]).stdout
+    );
+}
+#[test]
 fn filters_and_severity_are_independent_of_confidence() {
     let f = fixture();
     let o = cli(
@@ -103,6 +128,19 @@ fn missing_entries_are_incomplete_and_invalid_config_is_an_error() {
     assert_eq!(o.status.code(), Some(2));
 }
 #[test]
+fn invalid_workspace_globs_are_configuration_errors() {
+    let f = fixture();
+    for key in ["entries", "project", "exclude"] {
+        f.write(
+            "deadwood.toml",
+            &format!("[workspaces.'packages/*']\n{key}=['src/[']"),
+        );
+        let o = cli(&f, &[]);
+        assert_eq!(o.status.code(), Some(2), "{key}");
+        assert!(String::from_utf8_lossy(&o.stderr).contains("invalid pattern src/["));
+    }
+}
+#[test]
 fn ignore_issues_checks_paths_and_issue_names_separately() {
     let f = fixture();
     for path in ["src/leaf.ts", "src/*.ts"] {
@@ -164,6 +202,63 @@ export const adjacent = 5;
             assert!(findings.iter().any(|f| f["name"] == name));
         }
     }
+}
+#[test]
+fn tag_filters_match_whole_documentation_tags() {
+    let f = fixture();
+    f.write(
+        "src/leaf.ts",
+        "export const used=1;\n/** @internal */\nexport const hidden=2;\n/** @internalized */\nexport const visible=3;",
+    );
+    for (tag, expected) in [("-internal", "visible"), ("+internal", "hidden")] {
+        f.write("deadwood.toml", &format!("tags=['{tag}']"));
+        let d = doc(&cli(&f, &["--include", "unused_export"]));
+        let findings = d["findings"].as_array().unwrap();
+        assert_eq!(findings.len(), 1, "{tag}");
+        assert_eq!(findings[0]["name"], expected);
+    }
+}
+#[test]
+fn workspace_globs_select_files_relative_to_each_package() {
+    let f = Fixture::new(&[
+        ("package.json", r#"{"workspaces":["packages/*"]}"#),
+        (
+            "deadwood.toml",
+            "[workspaces.\"packages/*\"]\nproject=['src/**']\nexclude=['src/generated.ts']",
+        ),
+    ]);
+    for package in ["packages/a", "packages/b"] {
+        f.write(&format!("{package}/package.json"), "{}");
+        f.write(&format!("{package}/src/index.ts"), "console.log(1)");
+        f.write(&format!("{package}/src/generated.ts"), "export const x=1");
+        f.write(&format!("{package}/other.ts"), "export const y=2");
+    }
+    let d = doc(&cli(&f, &[]));
+    assert_eq!(d["summary"]["files"], 2);
+    assert_eq!(d["summary"]["roots"], 2);
+    assert_eq!(d["complete"], true);
+}
+#[test]
+fn workspace_dependency_ignores_cover_manifests_and_sources_without_leaking() {
+    let f = Fixture::new(&[
+        ("package.json", r#"{"workspaces":["packages/*"]}"#),
+        (
+            "deadwood.toml",
+            "[workspaces.'packages/a']\nignore_dependencies=['old','tool','missing']",
+        ),
+        (
+            "packages/a/package.json",
+            r#"{"dependencies":{"old":"*"},"devDependencies":{"tool":"*"}}"#,
+        ),
+        ("packages/a/src/index.ts", "import 'missing'"),
+        ("packages/b/package.json", r#"{"dependencies":{"old":"*"}}"#),
+        ("packages/b/src/index.ts", "console.log('b')"),
+    ]);
+    let d = doc(&cli(&f, &[]));
+    let findings = d["findings"].as_array().unwrap();
+    assert_eq!(findings.len(), 1, "{d}");
+    assert_eq!(findings[0]["file"], "packages/b/package.json");
+    assert_eq!(findings[0]["name"], "old");
 }
 #[test]
 fn workspace_fixes_and_traces_stay_scoped_across_rescan() {

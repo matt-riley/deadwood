@@ -22,6 +22,7 @@ pub struct Plan {
     pub changes: Vec<Change>,
     root: PathBuf,
     stamp: u64,
+    config_input: Option<(PathBuf, u64)>,
     cache: Option<PathBuf>,
 }
 pub fn plan(project: &Project, report: &Report, remove_files: bool) -> Result<Plan, String> {
@@ -36,8 +37,7 @@ pub fn plan_with(
     if !report.complete || report.summary.unresolved > 0 {
         return Err("refusing fixes: analysis is incomplete or has unresolved references".into());
     }
-    if crate::cache::snapshot_with(&project.root, project.config.cache.as_deref()) != project.stamp
-    {
+    if !project.is_current() {
         return Err("refusing fixes: project changed since analysis".into());
     }
     let mut by_file = BTreeMap::<String, Vec<_>>::new();
@@ -52,6 +52,7 @@ pub fn plan_with(
     let mut plan = Plan {
         root: project.root.clone(),
         stamp: project.stamp,
+        config_input: project.config_input.clone(),
         cache: project.config.cache.clone(),
         actions: Vec::new(),
         changes: Vec::new(),
@@ -82,25 +83,21 @@ pub fn plan_with(
             });
             continue;
         }
-        let replacement = replacement_for(project, &path, &file, &original, &issues, native)?;
-        if let Some(replacement) = replacement.filter(|r| r != &original) {
+        let mut edited = HashSet::new();
+        let replacement = replacement_for(
+            project,
+            &path,
+            &file,
+            &original,
+            &issues,
+            native,
+            &mut edited,
+        )?;
+        if let Some(replacement) = replacement.filter(|r| !edited.is_empty() && r != &original) {
             plan.actions.push(FixAction {
                 file: file.clone(),
                 action: "edit".into(),
-                names: issues
-                    .iter()
-                    .filter(|f| {
-                        matches!(
-                            f.kind.as_str(),
-                            "unused_dependency"
-                                | "unused_dev_dependency"
-                                | "unused_catalog"
-                                | "unused_export"
-                                | "unused_type"
-                        )
-                    })
-                    .map(|f| f.name.clone())
-                    .collect(),
+                names: issues.iter().filter_map(|f| edited.take(&f.name)).collect(),
             });
             plan.changes.push(Change {
                 file,
@@ -118,6 +115,7 @@ fn replacement_for(
     original: &[u8],
     issues: &[&crate::model::Finding],
     native: bool,
+    edited: &mut HashSet<String>,
 ) -> Result<Option<Vec<u8>>, String> {
     let names: HashSet<_> = issues
         .iter()
@@ -130,12 +128,13 @@ fn replacement_for(
         .map(|f| f.name.as_str())
         .collect();
     Ok(if path.file_name().is_some_and(|n| n == "package.json") {
-        fix_package_json(original, issues)?
+        fix_package_json(original, issues, edited)?
     } else if path.file_name().is_some_and(|n| n == "pnpm-workspace.yaml") && !names.is_empty() {
         Some(
             fix_catalog(
                 std::str::from_utf8(original).map_err(|e| e.to_string())?,
                 issues,
+                edited,
             )?
             .into_bytes(),
         )
@@ -151,6 +150,7 @@ fn replacement_for(
                 path,
                 std::str::from_utf8(original).map_err(|e| e.to_string())?,
                 &names,
+                edited,
             )?
             .into_bytes(),
         )
@@ -170,6 +170,7 @@ fn replacement_for(
                     std::str::from_utf8(original).map_err(|e| e.to_string())?,
                     file,
                     &names,
+                    edited,
                 )?
                 .into_bytes(),
             )
@@ -206,7 +207,12 @@ fn apply_edits(source: &str, edits: &[(std::ops::Range<usize>, String)]) -> Resu
     }
     Ok(result)
 }
-fn fix_exports(source: &str, file: &str, unused: &HashSet<&str>) -> Result<String, String> {
+fn fix_exports(
+    source: &str,
+    file: &str,
+    unused: &HashSet<&str>,
+    edited: &mut HashSet<String>,
+) -> Result<String, String> {
     let record = crate::parse::parse(PathBuf::from(file), file.into(), source);
     let mut parser = Parser::new();
     parser
@@ -282,8 +288,15 @@ fn fix_exports(source: &str, file: &str, unused: &HashSet<&str>) -> Result<Strin
         }
     }
     let result = apply_edits(source, &edits)?;
-    if crate::parse::parse(PathBuf::from(file), file.into(), &result).parse_error {
+    let updated = crate::parse::parse(PathBuf::from(file), file.into(), &result);
+    if updated.parse_error {
         return Err(format!("fix would introduce syntax errors: {file}"));
+    }
+    let remaining: HashSet<_> = updated.exports.iter().map(|e| &e.name).collect();
+    for export in record.exports {
+        if unused.contains(export.name.as_str()) && !remaining.contains(&export.name) {
+            edited.insert(export.name);
+        }
     }
     Ok(result)
 }
@@ -291,7 +304,12 @@ fn named_child<'a>(node: Node<'a>, kind: &str) -> Option<Node<'a>> {
     let mut c = node.walk();
     node.named_children(&mut c).find(|n| n.kind() == kind)
 }
-fn atomic_write(path: &Path, bytes: &[u8]) -> Result<(), String> {
+fn atomic_write(
+    path: &Path,
+    bytes: &[u8],
+    permissions: &fs::Permissions,
+    create: bool,
+) -> Result<(), String> {
     let tmp = path.with_extension(format!("deadwood-{}-tmp", std::process::id()));
     let mut file = fs::OpenOptions::new()
         .write(true)
@@ -299,18 +317,27 @@ fn atomic_write(path: &Path, bytes: &[u8]) -> Result<(), String> {
         .open(&tmp)
         .map_err(|e| e.to_string())?;
     let result = (|| {
-        if let Ok(metadata) = fs::metadata(path) {
-            fs::set_permissions(&tmp, metadata.permissions()).map_err(|e| e.to_string())?;
-        }
+        file.set_permissions(permissions.clone())
+            .map_err(|e| e.to_string())?;
         file.write_all(bytes).map_err(|e| e.to_string())?;
         file.sync_all().map_err(|e| e.to_string())?;
-        fs::rename(&tmp, path).map_err(|e| e.to_string())
+        if create {
+            // Publish a restored deletion only if the path is still vacant.
+            fs::hard_link(&tmp, path).map_err(|e| e.to_string())
+        } else {
+            fs::rename(&tmp, path).map_err(|e| e.to_string())
+        }
     })();
     let _ = fs::remove_file(&tmp);
     result
 }
 pub fn apply(plan: &Plan, verify: Option<&str>) -> Result<Option<PathBuf>, String> {
-    if crate::cache::snapshot_with(&plan.root, plan.cache.as_deref()) != plan.stamp {
+    if !crate::cache::is_current(
+        &plan.root,
+        plan.cache.as_deref(),
+        plan.stamp,
+        plan.config_input.as_ref(),
+    ) {
         return Err("refusing fixes: stale project snapshot".into());
     }
     for change in &plan.changes {
@@ -350,12 +377,15 @@ pub fn apply(plan: &Plan, verify: Option<&str>) -> Result<Option<PathBuf>, Strin
             if fs::read(&path).map_err(|e| e.to_string())? != change.original {
                 return Err(format!("file changed during fix: {}", change.file));
             }
+            let permissions = fs::metadata(&path)
+                .map_err(|e| e.to_string())?
+                .permissions();
             if let Some(bytes) = &change.replacement {
-                atomic_write(&path, bytes)?;
+                atomic_write(&path, bytes, &permissions, false)?;
             } else {
                 fs::remove_file(&path).map_err(|e| e.to_string())?;
             }
-            applied.push(change);
+            applied.push((change, permissions));
         }
         if let Some(command) = verify {
             crate::output::command(command, "", &plan.root)?;
@@ -363,18 +393,43 @@ pub fn apply(plan: &Plan, verify: Option<&str>) -> Result<Option<PathBuf>, Strin
         Ok(())
     })();
     if let Err(error) = result {
-        for change in applied.into_iter().rev() {
+        let mut errors = Vec::new();
+        for (change, permissions) in applied.into_iter().rev() {
             let path = plan.root.join(&change.file);
-            let current = fs::read(&path).ok();
-            if current != change.replacement {
-                return Err(format!(
-                    "{error}; rollback refused because {} changed externally; backup: {}",
-                    change.file,
-                    backup.display()
+            let unchanged = match &change.replacement {
+                Some(bytes) => {
+                    checked_path(&plan.root, &change.file).is_ok()
+                        && fs::metadata(&path)
+                            .is_ok_and(|m| m.is_file() && m.permissions() == permissions)
+                        && fs::read(&path).is_ok_and(|current| current == *bytes)
+                }
+                None => {
+                    let parent = path.parent().unwrap();
+                    fs::canonicalize(parent).is_ok_and(|p| p == parent)
+                        && fs::symlink_metadata(&path)
+                            .is_err_and(|e| e.kind() == std::io::ErrorKind::NotFound)
+                }
+            };
+            if !unchanged {
+                errors.push(format!(
+                    "rollback refused because {} changed externally",
+                    change.file
                 ));
+            } else if let Err(e) = atomic_write(
+                &path,
+                &change.original,
+                &permissions,
+                change.replacement.is_none(),
+            ) {
+                errors.push(format!("rollback {}: {e}", change.file));
             }
-            atomic_write(&path, &change.original)
-                .map_err(|e| format!("{error}; rollback: {e}; backup: {}", backup.display()))?;
+        }
+        if !errors.is_empty() {
+            return Err(format!(
+                "{error}; {}; backup: {}",
+                errors.join("; "),
+                backup.display()
+            ));
         }
         return Err(format!(
             "fix rolled back: {error}; backup: {}",
@@ -388,6 +443,7 @@ fn fix_native_manifest(
     path: &Path,
     source: &str,
     unused: &HashSet<&str>,
+    edited: &mut HashSet<String>,
 ) -> Result<String, String> {
     if path.file_name().is_some_and(|n| n == "Cargo.toml") {
         let value: toml::Value = toml::from_str(source).map_err(|e| e.to_string())?;
@@ -415,6 +471,7 @@ fn fix_native_manifest(
             table: &mut toml_edit::Table,
             unused: &HashSet<&str>,
             protected: &HashSet<String>,
+            edited: &mut HashSet<String>,
         ) {
             for section in ["dependencies", "dev-dependencies", "build-dependencies"] {
                 if let Some(deps) = table
@@ -431,18 +488,19 @@ fn fix_native_manifest(
                         .collect();
                     for name in names {
                         deps.remove(&name);
+                        edited.insert(name.replace('-', "_"));
                     }
                 }
             }
         }
-        remove(document.as_table_mut(), unused, &protected);
+        remove(document.as_table_mut(), unused, &protected, edited);
         if let Some(targets) = document
             .get_mut("target")
             .and_then(toml_edit::Item::as_table_mut)
         {
             for (_, target) in targets.iter_mut() {
                 if let Some(table) = target.as_table_mut() {
-                    remove(table, unused, &protected);
+                    remove(table, unused, &protected, edited);
                 }
             }
         }
@@ -468,10 +526,10 @@ fn fix_native_manifest(
             } else {
                 text.strip_prefix("require ")
             };
-            if dep
-                .and_then(|s| s.split_whitespace().next())
-                .is_some_and(|name| unused.contains(name))
+            if let Some(name) = dep.and_then(|s| s.split_whitespace().next())
+                && unused.contains(name)
             {
+                edited.insert(name.to_string());
                 continue;
             }
             output.push_str(line);
@@ -526,9 +584,13 @@ fn fix_native_manifest(
                         .child_by_field_name("value")
                         .map(|n| source[n.byte_range()].trim_matches(['\'', '"']))
                         .unwrap_or("");
-                    !raw.split_whitespace()
-                        .next()
-                        .is_some_and(|name| unused.contains(name))
+                    if let Some(name) = raw.split_whitespace().next()
+                        && unused.contains(name)
+                    {
+                        edited.insert(name.to_string());
+                        return false;
+                    }
+                    true
                 })
                 .map(|n| &source[n.byte_range()])
                 .collect();
@@ -547,6 +609,7 @@ fn fix_native_manifest(
 fn fix_package_json(
     original: &[u8],
     issues: &[&crate::model::Finding],
+    edited: &mut HashSet<String>,
 ) -> Result<Option<Vec<u8>>, String> {
     let mut v: serde_json::Value = serde_json::from_slice(original).map_err(|e| e.to_string())?;
     let dependencies: HashSet<_> = issues
@@ -569,27 +632,36 @@ fn fix_package_json(
                 .map(|ns| (ns, f.name.as_str()))
         })
         .collect();
+    let mut keep = |name: &str, unused: bool| {
+        if unused {
+            edited.insert(name.to_string());
+        }
+        !unused
+    };
     for key in ["dependencies", "devDependencies"] {
         if let Some(m) = v.get_mut(key).and_then(serde_json::Value::as_object_mut) {
-            m.retain(|name, _| !dependencies.contains(name.as_str()));
+            m.retain(|name, _| keep(name, dependencies.contains(name.as_str())));
         }
     }
     for key in ["catalog", "catalogs"] {
         if let Some(m) = v.get_mut(key).and_then(serde_json::Value::as_object_mut) {
             if key == "catalog" {
-                m.retain(|name, _| !catalogs.contains(&("default", name.as_str())));
+                m.retain(|name, _| keep(name, catalogs.contains(&("default", name.as_str()))));
             } else {
                 for (namespace, catalog) in m.iter_mut() {
                     if let Some(catalog) = catalog.as_object_mut() {
                         catalog.retain(|name, _| {
-                            !catalogs.contains(&(namespace.as_str(), name.as_str()))
+                            keep(
+                                name,
+                                catalogs.contains(&(namespace.as_str(), name.as_str())),
+                            )
                         });
                     }
                 }
             }
         }
     }
-    Ok(if dependencies.is_empty() && catalogs.is_empty() {
+    Ok(if edited.is_empty() {
         None
     } else {
         Some(
@@ -602,7 +674,11 @@ fn fix_package_json(
     })
 }
 
-fn fix_catalog(source: &str, issues: &[&crate::model::Finding]) -> Result<String, String> {
+fn fix_catalog(
+    source: &str,
+    issues: &[&crate::model::Finding],
+    edited: &mut HashSet<String>,
+) -> Result<String, String> {
     let lines: Vec<_> = source.split_inclusive('\n').collect();
     let mut offset = 0;
     let mut edits = Vec::new();
@@ -616,6 +692,7 @@ fn fix_catalog(source: &str, issues: &[&crate::model::Finding]) -> Result<String
                     .is_some_and(|(key, _)| key.trim_matches(['\'', '"']) == issue.name)
             {
                 edits.push((offset..offset + line.len(), String::new()));
+                edited.insert(issue.name.clone());
             }
         }
         offset += line.len();

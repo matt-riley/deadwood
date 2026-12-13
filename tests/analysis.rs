@@ -114,6 +114,30 @@ fn json_budget_keeps_output_parseable_and_bounded() {
 }
 
 #[test]
+fn json_budget_keeps_the_longest_fitting_prefix_and_counts_omissions() {
+    let root = fixture("prefix-budget");
+    write(&root.join("src/index.ts"), "console.log(1)");
+    for i in 0..24 {
+        write(
+            &root.join(format!("src/unused{i}.ts")),
+            "export const x = 1;",
+        );
+    }
+    let project = discover::discover(&root, None, false).unwrap();
+    let report = report::build(&project, &resolve::build(&project));
+    assert_eq!(report.findings.len(), 24);
+    for keep in [0, 1, 14, 15, 23, 24] {
+        let mut expected = report.clone();
+        expected.findings.truncate(keep);
+        expected.dropped.not_shown = 24 - keep;
+        let json = serde_json::to_string(&expected).unwrap();
+        assert_eq!(
+            report::render_json(report.clone(), json.len().div_ceil(4)),
+            json
+        );
+    }
+}
+#[test]
 fn resolves_go_local_packages() {
     let root = fixture("go");
     write(

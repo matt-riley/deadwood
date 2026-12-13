@@ -116,6 +116,46 @@ fn go_work_and_replace_resolve_local_modules() {
     assert!(!has(&r, "unused_dependency", "example.test/lib"));
 }
 #[test]
+fn go_raw_string_import_keeps_the_package_reachable() {
+    let f = Fixture::new(&[
+        ("go.mod", "module example.test/probe\ngo 1.23\n"),
+        (
+            "main.go",
+            "package main\nimport `example.test/probe/lib`\nfunc main(){lib.Used()}",
+        ),
+        ("lib/lib.go", "package lib\nfunc Used(){}"),
+    ]);
+    let r = f.report();
+    assert_eq!(r.summary.reachable_files, 2);
+    assert!(r.complete, "{:?}", r.diagnostics);
+}
+#[test]
+fn go_platform_constraints_only_match_filename_suffixes() {
+    let f = Fixture::new(&[
+        ("go.mod", "module example.test/probe\ngo 1.23\n"),
+        ("windows.go", "package main"),
+        ("worker_windows_more.go", "package main"),
+        ("worker_linux_amd64.go", "package main"),
+        ("worker_windows.go", "package main"),
+        ("worker_arm64.go", "package main"),
+        ("worker_windows_amd64_test.go", "package main"),
+    ]);
+    let p = discover::discover_with(f.path(), None, true, |c| {
+        c.target = Some("linux/amd64".into())
+    })
+    .unwrap();
+    let mut files: Vec<_> = p.files.iter().map(|f| f.display_path.as_str()).collect();
+    files.sort_unstable();
+    assert_eq!(
+        files,
+        [
+            "windows.go",
+            "worker_linux_amd64.go",
+            "worker_windows_more.go"
+        ]
+    );
+}
+#[test]
 fn rust_path_attributes_and_pub_uses_preserve_public_api() {
     let f = Fixture::new(&[
         (
@@ -168,6 +208,19 @@ fn build_tags_and_cfg_remove_disabled_imports() {
     ));
 }
 #[test]
+fn disabled_rust_cfg_skips_comments_before_the_item() {
+    let f = Fixture::new(&[
+        ("Cargo.toml", "[package]\nname='probe'\nversion='0.1.0'\n"),
+        (
+            "src/main.rs",
+            "#[cfg(any())]\n// disabled\n/* still disabled */\nuse missing::Thing;\nuse active::Item;\nfn main(){}",
+        ),
+    ]);
+    let r = f.report();
+    assert!(!has(&r, "unlisted_dependency", "missing"));
+    assert!(has(&r, "unlisted_dependency", "active"));
+}
+#[test]
 fn lua_module_tables_and_dofile_paths_resolve() {
     let f = Fixture::new(&[
         (
@@ -184,6 +237,35 @@ fn lua_module_tables_and_dofile_paths_resolve() {
     assert_eq!(r.summary.reachable_files, 3);
     assert!(!has(&r, "unused_symbol", "used"));
     assert!(has(&r, "unused_symbol", "unused"));
+}
+#[test]
+fn lua_literal_calls_resolve_without_relying_on_whitespace_or_parentheses() {
+    let f = Fixture::new(&[
+        ("deadwood.toml", "entries=['main.lua']"),
+        (
+            "main.lua",
+            r#"require( "helper" )
+require "other"
+dofile ( 'setup.lua' )
+loadfile( -- script
+    "script.lua", "t" )"#,
+        ),
+        ("helper.lua", "return {}"),
+        ("other.lua", "return {}"),
+        ("setup.lua", "print('setup')"),
+        ("script.lua", "return 1"),
+    ]);
+    let r = f.report();
+    assert_eq!(r.summary.reachable_files, 5);
+    assert!(r.complete, "{:?}", r.diagnostics);
+}
+#[test]
+fn lua_loadfile_mode_is_not_a_module_path() {
+    let f = Fixture::new(&[("main.lua", "loadfile(path, 't')")]);
+    let p = discover::discover(f.path(), None, true).unwrap();
+    assert_eq!(p.files.len(), 1);
+    assert!(p.files[0].imports.is_empty());
+    assert_eq!(p.files[0].dynamic_references.len(), 1);
 }
 #[test]
 fn malformed_tsconfig_fails_instead_of_disabling_resolution() {
