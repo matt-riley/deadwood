@@ -1,5 +1,13 @@
 # Changelog
 
+## [0.1.3](https://github.com/matt-riley/deadwood/compare/v0.1.2...v0.1.3) (2026-12-13)
+
+
+### Bug Fixes
+
+* **analysis:** honor file and comment suppressions without hiding unrelated findings ([#7](https://github.com/matt-riley/deadwood/issues/7)) ([26ea02d](https://github.com/matt-riley/deadwood/commit/26ea02ded695293b3fbbf8545c85d72e3c2172a0))
+* preserve live code and guard automatic fixes across workspaces ([#9](https://github.com/matt-riley/deadwood/issues/9)) ([92b1547](https://github.com/matt-riley/deadwood/commit/92b15472a25eb6e827f6a6d1f62f47ef71c193e5))
+
 ## [0.1.2](https://github.com/matt-riley/deadwood/compare/v0.1.1...v0.1.2) (2026-10-18)
 
 
