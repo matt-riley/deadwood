@@ -82,8 +82,11 @@ Literal `import.meta.glob`, worker URL and Rust include paths create source
 edges. Nonliteral module or worker paths produce incomplete-analysis
 diagnostics instead of unsafe deletion candidates. A dynamic import with a
 literal path keeps the target's exports because consumers can access the
-whole namespace. Named re-exports keep the source binding they require. Go test harnesses, exported receiver
-methods, Rust trait implementations/tests and LÖVE callbacks are conservatively
+whole namespace. Named re-exports keep the source binding they require.
+Imported non-source files (CSS, JSON, `?raw`/`?url` assets) resolve when they
+exist, and packages loaded by an imported stylesheet count as used. Components
+without a configured compiler stay unresolved because they can hide imports.
+Declarations in generated Go files, Go test harnesses, exported receiver methods, Rust trait implementations/tests and LÖVE callbacks are conservatively
 preserved.
 
 Built-in entry adapters cover Next, Remix/React Router, Astro, SvelteKit, Nuxt,

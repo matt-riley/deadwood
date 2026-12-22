@@ -415,6 +415,7 @@ fn apply(project: &Project, graph: &mut Graph, semantic: &SemanticGraph, live: &
             for import in &project.files[file].imports {
                 if package.imports.contains(&import.raw) {
                     graph.package_uses.push(PackageUse {
+                        inferred: false,
                         file,
                         line: import.line,
                         name: import.raw.clone(),

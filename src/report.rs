@@ -259,6 +259,13 @@ fn is_system_import(language: crate::model::Language, raw: &str) -> bool {
                 | "core"
                 | "alloc"
                 | "proc_macro"
+                | "test"
+                // Tool attribute namespaces, e.g. #[rustfmt::skip].
+                | "rustfmt"
+                | "clippy"
+                | "miri"
+                | "diagnostic"
+                | "rust_analyzer"
                 | "str"
                 | "char"
                 | "bool"
@@ -739,7 +746,7 @@ fn native_findings(project: &Project, graph: &Graph, index: usize, findings: &mu
             .iter()
             .any(|(i, n)| *i == index && n == name)
     };
-    if file.is_test && !project.config.include_tests {
+    if file.is_test && !project.config.include_tests || go_generated(file) {
         return;
     }
     let library = match file.language {
@@ -773,6 +780,18 @@ fn native_findings(project: &Project, graph: &Graph, index: usize, findings: &mu
     }
 }
 
+/// The marker defined by `go help generate`; it must precede the package clause.
+fn go_generated(file: &crate::model::FileRecord) -> bool {
+    file.language == crate::model::Language::Go
+        && file
+            .source
+            .lines()
+            .take_while(|line| !line.starts_with("package "))
+            .any(|line| {
+                line.starts_with("// Code generated ") && line.trim_end().ends_with(" DO NOT EDIT.")
+            })
+}
+
 fn semantic_findings(project: &Project, graph: &Graph, findings: &mut Vec<Finding>) {
     for semantic in &graph.semantic {
         let Ok(live) = semantic.reachable() else {
@@ -790,7 +809,7 @@ fn semantic_findings(project: &Project, graph: &Graph, findings: &mut Vec<Findin
             else {
                 continue;
             };
-            if !graph.reachable[index] {
+            if !graph.reachable[index] || go_generated(file) {
                 continue;
             }
             findings.push(finding(
@@ -922,7 +941,7 @@ fn unlisted_findings(project: &Project, graph: &Graph, findings: &mut Vec<Findin
     let mut unlisted = HashSet::new();
     for usage in &graph.package_uses {
         let file = &project.files[usage.file];
-        if usage.resolved || is_system_import(file.language, &usage.raw) {
+        if usage.resolved || usage.inferred || is_system_import(file.language, &usage.raw) {
             continue;
         }
         let Some(owner) = project.owner(usage.file) else {

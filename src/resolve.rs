@@ -276,6 +276,21 @@ pub fn resolve_import(project: &Project, source: usize, raw: &str, kind: ImportK
         Language::Rust => candidates.extend(rust_candidates(project, source, raw, kind, dir)),
         Language::Lua => candidates.extend(lua_candidates(project, source, raw, dir)),
     }
+    let targets = scanned(project, candidates);
+    if targets.is_empty()
+        && file.language == Language::Rust
+        && let Some(path) = raw.strip_prefix("crate::")
+    {
+        return rust_root_item(
+            project,
+            source,
+            path.split("::").next().unwrap_or(path),
+            dir,
+        );
+    }
+    targets
+}
+fn scanned(project: &Project, candidates: Vec<PathBuf>) -> Vec<usize> {
     candidates
         .into_iter()
         .filter_map(|p| {
@@ -288,13 +303,21 @@ pub fn resolve_import(project: &Project, source: usize, raw: &str, kind: ImportK
 }
 fn file_candidates(base: &Path, extensions: &[&str]) -> Vec<PathBuf> {
     let mut candidates = vec![base.to_path_buf()];
-    let stem = if base.extension().is_some() {
-        base.with_extension("")
-    } else {
-        base.to_path_buf()
-    };
+    // `./leaf.js` may name leaf.ts, but `./tool.generated` is a stem, not an extension.
+    let written = base.extension().and_then(|e| e.to_str());
+    let replaceable = written.is_some_and(|e| {
+        matches!(
+            e,
+            "js" | "jsx" | "mjs" | "cjs" | "ts" | "tsx" | "mts" | "cts"
+        )
+    });
     for ext in extensions {
-        candidates.push(stem.with_extension(ext));
+        if replaceable {
+            candidates.push(base.with_extension(ext));
+        }
+        let mut appended = base.as_os_str().to_owned();
+        appended.push(format!(".{ext}"));
+        candidates.push(appended.into());
         candidates.push(base.join(format!("index.{ext}")));
     }
     candidates
@@ -457,6 +480,25 @@ fn collect_edges(
                     edges[source].push(*target);
                 }
             }
+            let asset = (targets.is_empty()
+                && file.language.is_typescript()
+                && (local_ts || import.kind == ImportKind::Module))
+                .then(|| asset_file(project, source, &import.raw))
+                .flatten();
+            if let Some(path) = &asset {
+                let mut packages = Vec::new();
+                style_packages(path, &mut HashSet::new(), &mut packages);
+                for raw in packages {
+                    package_uses.push(PackageUse {
+                        file: source,
+                        line: import.line,
+                        name: package_name(&raw),
+                        raw,
+                        resolved: false,
+                        inferred: true,
+                    });
+                }
+            }
             let package = !local_ts
                 && matches!(import.kind, ImportKind::Package | ImportKind::RustUse)
                 && !is_local_rust_use(&import.raw)
@@ -473,6 +515,8 @@ fn collect_edges(
                     },
                     raw: import.raw.clone(),
                     resolved: !targets.is_empty(),
+                    inferred: import.inferred
+                        || file.language == Language::Rust && rust_local_name(file, import),
                 });
             }
             let external_lua = file.language == Language::Lua
@@ -481,6 +525,7 @@ fn collect_edges(
                 && import.kind != ImportKind::RustModule
                 && (!targets.is_empty() || local_rust_prefix(project, source, &import.raw));
             if targets.is_empty()
+                && asset.is_none()
                 && !external_lua
                 && !local_rust
                 && (local_ts || matches!(import.kind, ImportKind::Module | ImportKind::RustModule))
@@ -700,6 +745,8 @@ fn mark_imported_symbols(
 
 fn typescript_candidates(project: &Project, source: usize, raw: &str, dir: &Path) -> Vec<PathBuf> {
     let file = &project.files[source];
+    // Bundler queries such as `?raw` select a loader, not a different file.
+    let raw = raw.split('?').next().unwrap_or(raw);
     let mut candidates = Vec::new();
     if raw.starts_with('.') || Path::new(raw).is_absolute() {
         candidates.extend(file_candidates(
@@ -794,6 +841,204 @@ fn typescript_candidates(project: &Project, source: usize, raw: &str, dir: &Path
         }
     }
     candidates
+}
+
+/// An existing file that is imported but is not source deadwood can parse.
+fn asset_file(project: &Project, source: usize, raw: &str) -> Option<PathBuf> {
+    let dir = project
+        .owner(source)
+        .and_then(|m| m.path.parent())
+        .unwrap_or(&project.root);
+    let query = raw.split_once('?').map_or("", |(_, query)| query);
+    let opaque = query.split('&').any(|q| matches!(q, "raw" | "url"));
+    typescript_candidates(project, source, raw, dir)
+        .into_iter()
+        .filter(|path| path.is_file())
+        .find(|path| {
+            // Unscanned code can hide imports, so it stays unresolved and keeps blocking fixes.
+            let code = crate::lang::from_path(path).is_some()
+                || path.extension().and_then(|e| e.to_str()).is_some_and(|e| {
+                    matches!(e, "vue" | "svelte" | "astro" | "mdx" | "marko" | "coffee")
+                });
+            opaque || !code
+        })
+}
+/// Packages loaded by a stylesheet and the local stylesheets it imports.
+fn style_packages(path: &Path, seen: &mut HashSet<PathBuf>, packages: &mut Vec<String>) {
+    let style = path
+        .extension()
+        .and_then(|e| e.to_str())
+        .is_some_and(|e| matches!(e, "css" | "scss" | "sass" | "less" | "pcss" | "postcss"));
+    let path = fs::canonicalize(path).unwrap_or_else(|_| path.into());
+    if !style || !seen.insert(path.clone()) {
+        return;
+    }
+    let source = fs::read_to_string(&path).unwrap_or_default();
+    for rule in source.split('@').skip(1) {
+        let rule = rule.split([';', '\n']).next().unwrap_or(rule);
+        let Some((name, rest)) = rule.split_once(char::is_whitespace) else {
+            continue;
+        };
+        if !matches!(name, "import" | "use" | "forward" | "plugin" | "reference") {
+            continue;
+        }
+        // Only `@import` takes a list; later strings in other rules are configuration.
+        let limit = if name == "import" { usize::MAX } else { 1 };
+        let mut targets: Vec<_> = rest
+            .split(['"', '\''])
+            .skip(1)
+            .step_by(2)
+            .take(limit)
+            .collect();
+        if targets.is_empty() {
+            targets.extend(rest.split(['(', ')']).nth(1));
+        }
+        for target in targets {
+            let target = target.trim().trim_start_matches('~');
+            if target.is_empty() {
+                continue;
+            }
+            let local = path.parent().unwrap_or(&path).join(target);
+            for file in style_files(&local) {
+                style_packages(&file, seen, packages);
+            }
+            // An abbreviated name can also be a package, so a local match does not rule it out.
+            if !target.starts_with(['.', '/']) && !target.contains(':') && !local.is_file() {
+                packages.push(target.into());
+            }
+        }
+    }
+}
+
+/// Files a stylesheet import can name, including omitted extensions and Sass partials.
+fn style_files(path: &Path) -> Vec<PathBuf> {
+    let (Some(parent), Some(name)) = (path.parent(), path.file_name().and_then(|n| n.to_str()))
+    else {
+        return Vec::new();
+    };
+    let mut files = vec![path.to_path_buf(), parent.join(format!("_{name}"))];
+    for extension in ["scss", "sass", "css", "less"] {
+        for stem in [name.into(), format!("_{name}")] {
+            files.push(parent.join(format!("{stem}.{extension}")));
+        }
+        for stem in ["index", "_index"] {
+            files.push(path.join(format!("{stem}.{extension}")));
+        }
+    }
+    files.retain(|file| file.is_file());
+    files
+}
+
+/// Whether a path's first segment can name something in scope other than a crate.
+fn rust_local_name(file: &crate::model::FileRecord, import: &crate::model::Import) -> bool {
+    let first = import.raw.split("::").next().unwrap_or(&import.raw);
+    first.starts_with(|c: char| c.is_ascii_uppercase())
+        || file.symbols.iter().any(|s| s.name == first)
+        || file.source.contains(&format!("macro_rules! {first}"))
+        || file.imports.iter().any(|other| {
+            other.kind == ImportKind::RustUse
+                && other.raw != import.raw
+                && (other.alias.as_deref() == Some(first)
+                    || import.alias.is_none() && module_glob(&other.raw))
+        })
+}
+
+/// A module glob can bring any name into scope for expressions; an enum glob cannot.
+fn module_glob(raw: &str) -> bool {
+    raw.strip_suffix("::*").is_some_and(|path| {
+        !path
+            .rsplit("::")
+            .next()
+            .unwrap_or(path)
+            .starts_with(|c: char| c.is_ascii_uppercase())
+    })
+}
+
+/// Files that define or re-export `name` at the root of the crate containing `source`.
+fn rust_root_item(project: &Project, source: usize, name: &str, dir: &Path) -> Vec<usize> {
+    let path = &project.files[source].path;
+    let harness = ["tests", "examples", "benches"]
+        .iter()
+        .map(|d| dir.join(d))
+        .find(|d| path.starts_with(d));
+    let base = rust_root_dir(project, source, dir);
+    let entries = project
+        .owner(source)
+        .into_iter()
+        .flat_map(|m| m.entries.iter().chain(&m.library))
+        .map(|entry| dir.join(entry))
+        .collect::<Vec<_>>();
+    let mut queue: Vec<usize> = (0..project.files.len())
+        .filter(|i| {
+            let file = &project.files[*i].path;
+            let Some(parent) = file.parent() else {
+                return false;
+            };
+            match &harness {
+                Some(top) => parent == top || file.ends_with("main.rs") && path.starts_with(parent),
+                None => {
+                    parent == base
+                        && (file.ends_with("lib.rs")
+                            || file.ends_with("main.rs")
+                            || entries.contains(file))
+                }
+            }
+        })
+        .collect();
+    let mut seen = HashSet::new();
+    let mut found = Vec::new();
+    while let Some(index) = queue.pop() {
+        if !seen.insert(index) {
+            continue;
+        }
+        let file = &project.files[index];
+        let module = file
+            .imports
+            .iter()
+            .any(|i| i.kind == ImportKind::RustModule && i.raw == name);
+        if module {
+            found.extend(resolve_import(project, index, name, ImportKind::RustModule));
+        }
+        if module
+            || file.symbols.iter().any(|s| s.name == name)
+            || file.imports.iter().any(|i| {
+                i.kind == ImportKind::RustUse && !i.nested && i.alias.as_deref() == Some(name)
+            })
+        {
+            found.push(index);
+            continue;
+        }
+        for glob in file.imports.iter().filter(|i| {
+            i.kind == ImportKind::RustUse && !i.nested && i.alias.as_deref() == Some("*")
+        }) {
+            let first = glob.raw.split("::").next().unwrap_or(&glob.raw);
+            let raw = if local_rust_prefix(project, index, &glob.raw) {
+                format!("self::{}", glob.raw)
+            } else {
+                glob.raw.clone()
+            };
+            let targets = scanned(
+                project,
+                rust_candidates(project, index, &raw, ImportKind::RustUse, dir),
+            );
+            // Names behind a root glob over an enum, inline module or other crate cannot be enumerated here.
+            if targets.is_empty() && !matches!(first, "std" | "core" | "alloc") {
+                found.push(index);
+            }
+            queue.extend(targets);
+        }
+    }
+    if found.is_empty() {
+        // #[macro_export] places a macro at the crate root wherever it is defined.
+        let definition = format!("macro_rules! {name}");
+        found.extend((0..project.files.len()).filter(|i| {
+            let file = &project.files[*i];
+            file.language == Language::Rust
+                && project.owner(*i).map(|m| &m.path) == project.owner(source).map(|m| &m.path)
+                && file.source.contains(&definition)
+        }));
+    }
+    found
 }
 
 fn rust_candidates(

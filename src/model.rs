@@ -32,6 +32,12 @@ pub struct Import {
     pub public: bool,
     #[serde(default)]
     pub type_only: bool,
+    /// Read from an unexpanded token tree: proves a use, never a missing declaration.
+    #[serde(default)]
+    pub inferred: bool,
+    /// A Rust use inside an inline module or body, so not in scope at the file's root.
+    #[serde(default)]
+    pub nested: bool,
     pub raw: String,
     pub alias: Option<String>,
     pub line: u32,
@@ -264,6 +270,8 @@ pub struct PackageUse {
     pub name: String,
     pub raw: String,
     pub resolved: bool,
+    /// Keeps a dependency alive without being evidence that it is undeclared.
+    pub inferred: bool,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
