@@ -1,5 +1,12 @@
 # Changelog
 
+## [0.1.4](https://github.com/matt-riley/deadwood/compare/v0.1.3...v0.1.4) (2026-12-22)
+
+
+### Bug Fixes
+
+* **analysis:** resolve language references that caused false findings ([#10](https://github.com/matt-riley/deadwood/issues/10)) ([7ae35ce](https://github.com/matt-riley/deadwood/commit/7ae35ce1c878efba9d4b104cd040aef883fffa91))
+
 ## [0.1.3](https://github.com/matt-riley/deadwood/compare/v0.1.2...v0.1.3) (2026-12-13)
 
 
