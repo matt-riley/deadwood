@@ -312,7 +312,10 @@ pub fn rust_source(source: &str, config: &Config) -> String {
                 continue;
             }
             if matches!(child.kind(), "attribute_item" | "inner_attribute_item") {
-                attributes.get_or_insert(child.start_byte());
+                // Inner attributes belong to the enclosing node, not the next item.
+                if child.kind() == "attribute_item" {
+                    attributes.get_or_insert(child.start_byte());
+                }
                 let raw = child
                     .named_child(0)
                     .map(|n| &source[n.byte_range()])
@@ -427,5 +430,19 @@ mod tests {
             config.target = Some(target.into());
             assert_eq!(platform(&config), (os.into(), arch.into()));
         }
+    }
+    #[test]
+    fn disabled_items_keep_preceding_inner_attributes() {
+        let source =
+            "#![allow(unused)]\n#[doc = \"x\"]\n#[cfg(windows)]\nfn gone() {}\nfn kept() {}\n";
+        let config = Config {
+            target: Some("x86_64-unknown-linux-gnu".into()),
+            ..Default::default()
+        };
+        let output = rust_source(source, &config);
+        assert_eq!(
+            output.split_whitespace().collect::<Vec<_>>(),
+            ["#![allow(unused)]", "fn", "kept()", "{}"]
+        );
     }
 }

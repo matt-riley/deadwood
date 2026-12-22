@@ -809,7 +809,7 @@ fn semantic_findings(project: &Project, graph: &Graph, findings: &mut Vec<Findin
             else {
                 continue;
             };
-            if !graph.reachable[index] {
+            if !graph.reachable[index] || go_generated(file) {
                 continue;
             }
             findings.push(finding(

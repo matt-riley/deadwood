@@ -322,6 +322,7 @@ fn visit_typescript(
             public: false,
             type_only,
             inferred: false,
+            nested: false,
             alias: None,
             raw: raw.clone(),
             line: node.start_position().row as u32 + 1,
@@ -349,6 +350,7 @@ fn visit_typescript(
                 public: false,
                 type_only: false,
                 inferred: false,
+                nested: false,
                 alias: None,
                 kind: if is_relative(&raw) {
                     ImportKind::Module
@@ -814,6 +816,7 @@ fn visit_go(
             public: false,
             type_only: false,
             inferred: false,
+            nested: false,
             alias: node
                 .child_by_field_name("name")
                 .map(|name| text(name, source))
@@ -1026,6 +1029,7 @@ fn visit_rust(
                 public: false,
                 type_only: false,
                 inferred: node.kind() == "token_tree",
+                nested: false,
                 alias: None,
                 raw,
                 line: row as u32 + 1,
@@ -1042,6 +1046,7 @@ fn visit_rust(
             public: false,
             type_only: false,
             inferred: false,
+            nested: node.parent().is_some_and(|p| p.kind() != "source_file"),
             alias: Some(
                 node.child_by_field_name("alias")
                     .map_or_else(|| raw.clone(), |n| text(n, source)),
@@ -1064,6 +1069,7 @@ fn visit_rust(
             },
             type_only: false,
             inferred: false,
+            nested: false,
             alias: None,
             raw: text(name, source),
             line: node.start_position().row as u32 + 1,
@@ -1079,6 +1085,7 @@ fn visit_rust(
                 public: false,
                 type_only: false,
                 inferred: false,
+                nested: node.parent().is_some_and(|p| p.kind() != "source_file"),
                 alias: Some(alias),
                 raw,
                 line: node.start_position().row as u32 + 1,
@@ -1333,6 +1340,7 @@ fn resources(
                         public: false,
                         type_only: false,
                         inferred: false,
+                        nested: false,
                         alias: None,
                         raw,
                         line: node.start_position().row as u32 + 1,

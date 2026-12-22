@@ -882,18 +882,51 @@ fn style_packages(path: &Path, seen: &mut HashSet<PathBuf>, packages: &mut Vec<S
         if !matches!(name, "import" | "use" | "forward" | "plugin" | "reference") {
             continue;
         }
-        let quoted = rest.split(['"', '\'']).nth(1);
-        let Some(target) = quoted.or_else(|| rest.split(['(', ')']).nth(1)) else {
-            continue;
-        };
-        let target = target.trim().trim_start_matches('~');
-        let local = path.parent().unwrap_or(&path).join(target);
-        if target.starts_with('.') || local.is_file() {
-            style_packages(&local, seen, packages);
-        } else if !target.is_empty() && !target.contains(':') && !target.starts_with('/') {
-            packages.push(target.into());
+        // Only `@import` takes a list; later strings in other rules are configuration.
+        let limit = if name == "import" { usize::MAX } else { 1 };
+        let mut targets: Vec<_> = rest
+            .split(['"', '\''])
+            .skip(1)
+            .step_by(2)
+            .take(limit)
+            .collect();
+        if targets.is_empty() {
+            targets.extend(rest.split(['(', ')']).nth(1));
+        }
+        for target in targets {
+            let target = target.trim().trim_start_matches('~');
+            if target.is_empty() {
+                continue;
+            }
+            let local = path.parent().unwrap_or(&path).join(target);
+            for file in style_files(&local) {
+                style_packages(&file, seen, packages);
+            }
+            // An abbreviated name can also be a package, so a local match does not rule it out.
+            if !target.starts_with(['.', '/']) && !target.contains(':') && !local.is_file() {
+                packages.push(target.into());
+            }
         }
     }
+}
+
+/// Files a stylesheet import can name, including omitted extensions and Sass partials.
+fn style_files(path: &Path) -> Vec<PathBuf> {
+    let (Some(parent), Some(name)) = (path.parent(), path.file_name().and_then(|n| n.to_str()))
+    else {
+        return Vec::new();
+    };
+    let mut files = vec![path.to_path_buf(), parent.join(format!("_{name}"))];
+    for extension in ["scss", "sass", "css", "less"] {
+        for stem in [name.into(), format!("_{name}")] {
+            files.push(parent.join(format!("{stem}.{extension}")));
+        }
+        for stem in ["index", "_index"] {
+            files.push(path.join(format!("{stem}.{extension}")));
+        }
+    }
+    files.retain(|file| file.is_file());
+    files
 }
 
 /// Whether a path's first segment can name something in scope other than a crate.
@@ -968,19 +1001,16 @@ fn rust_root_item(project: &Project, source: usize, name: &str, dir: &Path) -> V
         }
         if module
             || file.symbols.iter().any(|s| s.name == name)
-            || file
-                .imports
-                .iter()
-                .any(|i| i.kind == ImportKind::RustUse && i.alias.as_deref() == Some(name))
+            || file.imports.iter().any(|i| {
+                i.kind == ImportKind::RustUse && !i.nested && i.alias.as_deref() == Some(name)
+            })
         {
             found.push(index);
             continue;
         }
-        for glob in file
-            .imports
-            .iter()
-            .filter(|i| i.kind == ImportKind::RustUse && i.alias.as_deref() == Some("*"))
-        {
+        for glob in file.imports.iter().filter(|i| {
+            i.kind == ImportKind::RustUse && !i.nested && i.alias.as_deref() == Some("*")
+        }) {
             let first = glob.raw.split("::").next().unwrap_or(&glob.raw);
             let raw = if local_rust_prefix(project, index, &glob.raw) {
                 format!("self::{}", glob.raw)
@@ -991,7 +1021,7 @@ fn rust_root_item(project: &Project, source: usize, name: &str, dir: &Path) -> V
                 project,
                 rust_candidates(project, index, &raw, ImportKind::RustUse, dir),
             );
-            // Names behind an external or inline glob cannot be enumerated here.
+            // Names behind a root glob over an enum, inline module or other crate cannot be enumerated here.
             if targets.is_empty() && !matches!(first, "std" | "core" | "alloc") {
                 found.push(index);
             }
