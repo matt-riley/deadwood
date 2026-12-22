@@ -89,6 +89,10 @@ without a configured compiler stay unresolved because they can hide imports.
 Declarations in generated Go files, Go test harnesses, exported receiver methods, Rust trait implementations/tests and LÖVE callbacks are conservatively
 preserved.
 
+Rust receiver types are not inferred, so a method counts as used when any
+reachable file calls a method of that name. Paths such as `Store::open` match
+only the named type, or any type when the name is an alias.
+
 Built-in entry adapters cover Next, Remix/React Router, Astro, SvelteKit, Nuxt,
 Storybook and common test/config files. They activate from package dependencies;
 `plugins = ["neovim", "love"]` enables Lua conventions explicitly. Adapters

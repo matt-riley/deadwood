@@ -70,14 +70,31 @@ pub fn build(project: &Project) -> Graph {
         &mut used_enum_members,
         &mut used_namespace_members,
     );
+    let associated = rust_associated_uses(project, &reachable);
     for (index, file) in project
         .files
         .iter()
         .enumerate()
         .filter(|(i, f)| reachable[*i] && !f.language.is_typescript())
     {
-        let _ = file;
         native_usage(project, &edges, &reachable, index, &mut used_symbols);
+        for symbol in &file.symbols {
+            let Some(owner) = &symbol.owner else {
+                continue;
+            };
+            let used = associated.get(symbol.name.as_str()).is_some_and(|uses| {
+                uses.iter().any(|(source, namespace)| {
+                    namespace.is_none_or(|n| n == owner)
+                        // Only `pub` items can be reached from another crate.
+                        && (symbol.public
+                            || project.owner(*source).map(|m| &m.path)
+                                == project.owner(index).map(|m| &m.path))
+                })
+            });
+            if used {
+                used_symbols.insert((index, symbol.name.clone()));
+            }
+        }
     }
     diagnostics.extend(unresolved.iter().map(|u| crate::model::Diagnostic {
         kind: "unresolved_reference".into(),
@@ -550,6 +567,61 @@ fn collect_edges(
     }
 }
 
+/// Reachable uses of Rust associated items by name: the using file and the type named, or
+/// `None` where the type is unknown. A receiver's type can come from any file, so these do
+/// not depend on what the using file imports.
+fn rust_associated_uses<'a>(
+    project: &'a Project,
+    reachable: &[bool],
+) -> HashMap<&'a str, HashSet<(usize, Option<&'a str>)>> {
+    let files = || {
+        project
+            .files
+            .iter()
+            .enumerate()
+            .filter(|(i, f)| reachable[*i] && f.language == Language::Rust)
+    };
+    // Renamed types are not traced back to their definitions.
+    let mut aliases = HashSet::new();
+    for (_, file) in files() {
+        let lines: Vec<_> = file.source.lines().collect();
+        aliases.extend(
+            file.symbols
+                .iter()
+                .filter(|s| {
+                    s.kind == crate::model::SymbolKind::Type
+                        && lines
+                            .get(s.line.saturating_sub(1) as usize)
+                            .is_some_and(|line| line.contains(&format!("type {}", s.name)))
+                })
+                .map(|s| s.name.as_str()),
+        );
+        aliases.extend(file.imports.iter().filter_map(|i| {
+            i.alias
+                .as_deref()
+                .filter(|a| i.kind == ImportKind::RustUse && i.raw.rsplit("::").next() != Some(a))
+        }));
+    }
+    let mut uses: HashMap<_, HashSet<_>> = HashMap::new();
+    for (index, file) in files() {
+        for reference in &file.member_references {
+            let namespace = reference.namespace.as_str();
+            // Generic arguments may themselves contain paths.
+            let namespace = namespace.split('<').next().unwrap_or(namespace);
+            let name = namespace
+                .trim_end_matches("::")
+                .rsplit("::")
+                .next()
+                .map(str::trim)
+                .filter(|n| !n.is_empty() && *n != "Self" && !aliases.contains(n));
+            uses.entry(reference.member.as_str())
+                .or_default()
+                .insert((index, name));
+        }
+    }
+    uses
+}
+
 fn native_usage(
     project: &Project,
     edges: &[Vec<usize>],
@@ -605,7 +677,7 @@ fn native_usage(
                 && consumer
                     .member_references
                     .iter()
-                    .any(|r| r.member == symbol.name)
+                    .any(|r| !r.namespace.is_empty() && r.member == symbol.name)
         });
         if used_locally || used_elsewhere || symbol.name == "init" && file.language == Language::Go
         {

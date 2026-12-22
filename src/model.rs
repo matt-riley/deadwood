@@ -68,6 +68,9 @@ pub struct ExportAlias {
 pub struct SymbolDefinition {
     #[serde(default)]
     pub contract: bool,
+    /// The type whose inherent Rust `impl` holds this item.
+    #[serde(default)]
+    pub owner: Option<String>,
     pub name: String,
     pub public: bool,
     pub line: u32,
@@ -89,6 +92,7 @@ pub struct SymbolImport {
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct MemberReference {
+    /// Empty for a Rust method call, whose receiver type is not known.
     pub namespace: String,
     pub member: String,
 }

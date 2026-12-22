@@ -953,12 +953,20 @@ fn visit_rust(
             {
                 symbol.contract = true;
             }
+            if let Some(block) = node
+                .parent()
+                .and_then(|list| list.parent())
+                .filter(|n| n.kind() == "impl_item" && n.child_by_field_name("trait").is_none())
+                && let Some(symbol) = symbols.last_mut()
+            {
+                symbol.owner = impl_type(block, source);
+            }
         }
     }
 
     if matches!(
         node.kind(),
-        "function_item" | "trait_item" | "struct_item" | "enum_item"
+        "function_item" | "trait_item" | "struct_item" | "enum_item" | "type_item" | "const_item"
     ) {
         let mut contract = inside(node, "trait_item");
         let mut ancestor = node.parent();
@@ -1004,16 +1012,50 @@ fn visit_rust(
         let parts: Vec<_> = raw.split("::").collect();
         if parts.len() >= 2 {
             member_references.push(MemberReference {
-                namespace: parts[..parts.len() - 1].join("::"),
+                namespace: self_type(parts[..parts.len() - 1].join("::"), node, source),
                 member: parts[parts.len() - 1].to_string(),
             });
         }
+    }
+    if node.kind() == "call_expression"
+        && let Some(function) = node.child_by_field_name("function")
+        && let Some(method) = if function.kind() == "generic_function" {
+            function.child_by_field_name("function")
+        } else {
+            Some(function)
+        }
+        && method.kind() == "field_expression"
+        && let Some(name) = method.child_by_field_name("field")
+    {
+        member_references.push(MemberReference {
+            namespace: String::new(),
+            member: text(name, source),
+        });
+    }
+    let mut attribute_paths = Vec::new();
+    if node.kind() == "token_tree" {
+        member_references.extend(token_members(node, source));
+        if inside(node, "attribute_item") {
+            attribute_paths = attribute_strings(node, source);
+        }
+        for (raw, _) in &attribute_paths {
+            let (namespace, name) = raw.rsplit_once("::").unwrap_or(("", raw));
+            symbol_references.push(name.into());
+            if !namespace.is_empty() {
+                member_references.push(MemberReference {
+                    namespace: self_type(namespace.into(), node, source),
+                    member: name.into(),
+                });
+            }
+        }
+        attribute_paths.retain(|(raw, _)| raw.contains("::"));
     }
 
     let paths = if node.kind() == "scoped_identifier" && !inside(node, "use_declaration") {
         vec![(text(node, source), node.start_position().row)]
     } else if node.kind() == "token_tree" {
-        token_paths(node, source)
+        attribute_paths.extend(token_paths(node, source));
+        attribute_paths
     } else {
         Vec::new()
     };
@@ -1125,6 +1167,96 @@ fn token_paths(tree: Node<'_>, source: &[u8]) -> Vec<(String, usize)> {
     paths
 }
 
+/// Method calls and associated paths inside a macro's flat tokens.
+fn token_members(tree: Node<'_>, source: &[u8]) -> Vec<MemberReference> {
+    let mut c = tree.walk();
+    let tokens: Vec<_> = tree.children(&mut c).collect();
+    let mut members = Vec::new();
+    for window in 1..tokens.len() {
+        let (separator, name) = (tokens[window - 1], tokens[window]);
+        if name.kind() != "identifier" {
+            continue;
+        }
+        let namespace = match separator.kind() {
+            // Without arguments or a turbofish this is a field access.
+            "." if tokens.get(window + 1).is_some_and(|n| {
+                n.kind() == "::" || n.kind() == "token_tree" && text(*n, source).starts_with('(')
+            }) =>
+            {
+                String::new()
+            }
+            "::" => window
+                .checked_sub(2)
+                .map(|i| tokens[i])
+                .filter(|n| n.kind() == "identifier" || n.kind() == "self")
+                .map_or_else(String::new, |n| self_type(text(n, source), tree, source)),
+            _ => continue,
+        };
+        members.push(MemberReference {
+            namespace,
+            member: text(name, source),
+        });
+    }
+    members
+}
+
+/// Function paths that serde attributes name in strings.
+fn attribute_strings(tree: Node<'_>, source: &[u8]) -> Vec<(String, usize)> {
+    let mut c = tree.walk();
+    let tokens: Vec<_> = tree.children(&mut c).collect();
+    tokens
+        .windows(3)
+        .filter(|w| {
+            w[1].kind() == "="
+                && w[2].kind() == "string_literal"
+                && matches!(
+                    text(w[0], source).as_str(),
+                    "default"
+                        | "with"
+                        | "serialize_with"
+                        | "deserialize_with"
+                        | "skip_serializing_if"
+                        | "getter"
+                )
+        })
+        .filter_map(|w| Some((string_literal(w[2], source)?, w[2].start_position().row)))
+        .filter(|(raw, _)| {
+            raw.split("::").all(|part| {
+                part.starts_with(|c: char| c.is_alphabetic() || c == '_')
+                    && part.chars().all(|c| c.is_alphanumeric() || c == '_')
+            })
+        })
+        .collect()
+}
+
+/// The name of the type an `impl` block is for, without its path or generics.
+fn impl_type(block: Node<'_>, source: &[u8]) -> Option<String> {
+    let mut node = block.child_by_field_name("type")?;
+    while let Some(inner) = match node.kind() {
+        "generic_type" | "reference_type" => node.child_by_field_name("type"),
+        "scoped_type_identifier" => node.child_by_field_name("name"),
+        _ => None,
+    } {
+        node = inner;
+    }
+    Some(text(node, source))
+}
+
+/// Replaces `Self` with the type of the enclosing `impl`.
+fn self_type(namespace: String, node: Node<'_>, source: &[u8]) -> String {
+    if namespace != "Self" {
+        return namespace;
+    }
+    let mut current = node.parent();
+    while let Some(parent) = current {
+        if parent.kind() == "impl_item" {
+            return impl_type(parent, source).unwrap_or(namespace);
+        }
+        current = parent.parent();
+    }
+    namespace
+}
+
 fn within_test_module(node: Node<'_>, source: &[u8]) -> bool {
     let mut current = node.parent();
     while let Some(parent) = current {
@@ -1209,6 +1341,7 @@ fn add_symbol(symbols: &mut Vec<SymbolDefinition>, name: String, line: u32, kind
     {
         symbols.push(SymbolDefinition {
             contract: false,
+            owner: None,
             name,
             line,
             kind,

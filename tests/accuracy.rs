@@ -321,3 +321,82 @@ fn sass_partials_are_followed_to_their_packages() {
         r.findings
     );
 }
+
+#[test]
+fn rust_method_calls_count_without_importing_the_definition() {
+    let f = Fixture::new(&[
+        ("Cargo.toml", CARGO),
+        (
+            "src/main.rs",
+            "mod store; mod session; mod view; fn main() { view::show(session::open()) }",
+        ),
+        (
+            "src/store.rs",
+            "pub struct Store(pub u8); pub struct Other;\nimpl Store {\n    pub fn direct(&self) {}\n    pub fn turbo<T>(&self) {}\n    pub fn in_macro(&self) -> u8 { 1 }\n    pub fn offset(&self, offset: u8) -> u8 { offset }\n    pub const LIMIT: u8 = 1;\n    pub fn aliased() {}\n    pub fn renamed() {}\n    pub fn field(&self) {}\n    pub fn idle(&self) {}\n    pub fn build() {}\n}\nimpl Other { pub fn make() {} }",
+        ),
+        (
+            "src/session.rs",
+            "use crate::store::Store;\npub use crate::store::Store as Vault; pub type Alias = Store; pub struct Session { pub store: Store }\npub mod kinds { pub use crate::store::Store; }\npub fn open() -> Session { Session { store: Store(1) } }",
+        ),
+        (
+            "src/view.rs",
+            "use crate::session::{Alias, Session, Vault, kinds};\nstruct Local { field: u8 } struct Unrelated; impl Unrelated { fn make() {} }\npub fn show(s: Session) {\n    let offset = Local { field: 1 }.field; s.store.direct(); s.store.turbo::<u8>(); s.store.offset(offset);\n    println!(\"{} {}\", s.store.in_macro(), kinds::Store::LIMIT);\n    Alias::aliased(); Vault::renamed(); Unrelated::make(); String::build();\n}",
+        ),
+    ]);
+    let r = f.report();
+    let mut found = kinds(&r, "unused_symbol");
+    found.sort();
+    // Field access and another type's associated function are not calls to these methods.
+    assert_eq!(
+        found,
+        ["build", "field", "idle", "make"],
+        "{:?}",
+        r.findings
+    );
+}
+
+#[test]
+fn private_rust_methods_need_a_caller_in_their_own_crate() {
+    let f = Fixture::new(&[
+        ("Cargo.toml", "[workspace]\nmembers=['one','two']\n"),
+        (
+            "one/Cargo.toml",
+            "[package]\nname='one'\nversion='0.1.0'\n[dependencies]\ntwo={path='../two'}\n",
+        ),
+        (
+            "one/src/main.rs",
+            "fn main() { let t = two::open(); t.hidden(); t.shared(); }",
+        ),
+        ("two/Cargo.toml", "[package]\nname='two'\nversion='0.1.0'\n"),
+        (
+            "two/src/lib.rs",
+            "mod inner; pub fn open() -> inner::Item { inner::Item }",
+        ),
+        (
+            "two/src/inner.rs",
+            "pub struct Item;\nimpl Item {\n    pub(crate) fn hidden(&self) {}\n    pub fn shared(&self) {}\n}",
+        ),
+    ]);
+    let r = f.report();
+    assert_eq!(kinds(&r, "unused_symbol"), ["hidden"], "{:?}", r.findings);
+}
+
+#[test]
+fn rust_attribute_paths_and_trait_items_are_used() {
+    let f = Fixture::new(&[
+        ("Cargo.toml", &format!("{CARGO}[dependencies]\nserde='1'\n")),
+        (
+            "src/main.rs",
+            "mod policy; mod defaults;\n#[derive(serde::Serialize)]\nstruct Config {\n    #[serde(skip_serializing_if = \"policy::Policy::is_default\", default = \"local\")] a: u8,\n    #[serde(default = \"defaults::remote\", rename = \"idle\")] b: u8,\n}\nfn local() -> u8 { 1 }\nfn idle() {}\nfn main() { let _ = Config { a: 1, b: 1 }; }",
+        ),
+        (
+            "src/policy.rs",
+            "pub struct Policy;\nimpl Policy {\n    pub fn is_default(&self) -> bool { true }\n    pub fn spare(&self) {}\n}\nimpl Iterator for Policy {\n    type Item = u8;\n    fn next(&mut self) -> Option<u8> { None }\n}",
+        ),
+        ("src/defaults.rs", "pub fn remote() -> u8 { 1 }"),
+    ]);
+    let r = f.report();
+    let mut found = kinds(&r, "unused_symbol");
+    found.sort();
+    assert_eq!(found, ["idle", "spare"], "{:?}", r.findings);
+}
