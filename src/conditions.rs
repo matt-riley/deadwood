@@ -306,11 +306,13 @@ pub fn rust_source(source: &str, config: &Config) -> String {
         let mut cursor = node.walk();
         let children: Vec<_> = node.named_children(&mut cursor).collect();
         let mut exclude = false;
+        let mut attributes = None;
         for child in children {
             if matches!(child.kind(), "line_comment" | "block_comment") {
                 continue;
             }
             if matches!(child.kind(), "attribute_item" | "inner_attribute_item") {
+                attributes.get_or_insert(child.start_byte());
                 let raw = child
                     .named_child(0)
                     .map(|n| &source[n.byte_range()])
@@ -327,8 +329,25 @@ pub fn rust_source(source: &str, config: &Config) -> String {
                 }
                 continue;
             }
+            let start = attributes.take().unwrap_or(child.start_byte());
             if exclude {
-                ranges.push(child.byte_range());
+                // These nodes own their attributes, so the whole node is the disabled item.
+                let owner = matches!(
+                    node.kind(),
+                    "match_arm" | "field_initializer" | "shorthand_field_initializer"
+                );
+                let item = if owner { node } else { child };
+                ranges.push(start.min(item.start_byte())..item.end_byte());
+                let mut next = item.next_sibling();
+                while let Some(comment) = next.filter(|n| n.is_extra()) {
+                    next = comment.next_sibling();
+                }
+                if let Some(comma) = next.filter(|n| n.kind() == ",") {
+                    ranges.push(comma.byte_range());
+                }
+                if owner {
+                    return;
+                }
                 exclude = false;
             } else {
                 disabled(child, source, config, ranges);

@@ -321,6 +321,7 @@ fn visit_typescript(
         imports.push(Import {
             public: false,
             type_only,
+            inferred: false,
             alias: None,
             raw: raw.clone(),
             line: node.start_position().row as u32 + 1,
@@ -347,6 +348,7 @@ fn visit_typescript(
             imports.push(Import {
                 public: false,
                 type_only: false,
+                inferred: false,
                 alias: None,
                 kind: if is_relative(&raw) {
                     ImportKind::Module
@@ -659,7 +661,7 @@ fn export_names(node: Node<'_>, source: &[u8]) -> Vec<String> {
             return vec![text(name, source)];
         }
         let mut names = Vec::new();
-        for declarator in descendants(declaration, "variable_declarator") {
+        for declarator in declarators(declaration) {
             if let Some(pattern) = declarator.child_by_field_name("name") {
                 names.extend(pattern_names(pattern, source).into_iter().map(|b| b.local));
             }
@@ -670,6 +672,17 @@ fn export_names(node: Node<'_>, source: &[u8]) -> Vec<String> {
         .into_iter()
         .filter(|b| b.local != "*")
         .map(|b| b.local)
+        .collect()
+}
+/// Declarators of this statement only, not ones nested in an initializer's function body.
+fn declarators(node: Node<'_>) -> Vec<Node<'_>> {
+    let mut c = node.walk();
+    node.named_children(&mut c)
+        .flat_map(|child| match child.kind() {
+            "variable_declarator" => vec![child],
+            "lexical_declaration" | "variable_declaration" => declarators(child),
+            _ => Vec::new(),
+        })
         .collect()
 }
 fn pattern_names(node: Node<'_>, source: &[u8]) -> Vec<SymbolBinding> {
@@ -708,10 +721,24 @@ fn visit_go(
     package: &mut Option<String>,
     has_main: &mut bool,
 ) {
+    // A value binding cannot shadow a name in type position. `pkg.Type` belongs to `pkg`.
+    let parent = node.parent().map_or("", |p| p.kind());
     if matches!(node.kind(), "identifier" | "field_identifier")
         && !shadowed(node, source, Language::Go)
+        || node.kind() == "type_identifier" && parent != "qualified_type"
     {
         symbol_references.push(text(node, source));
+    }
+    if node.kind() == "qualified_type"
+        && let (Some(package), Some(name)) = (
+            node.child_by_field_name("package"),
+            node.child_by_field_name("name"),
+        )
+    {
+        member_references.push(MemberReference {
+            namespace: text(package, source),
+            member: text(name, source),
+        });
     }
     if node.kind() == "selector_expression"
         && let (Some(operand), Some(field)) = (
@@ -755,19 +782,28 @@ fn visit_go(
                 symbol.contract = contract;
             }
         }
-    } else if matches!(node.kind(), "type_spec" | "const_spec" | "var_spec")
-        && let Some(name) = node.child_by_field_name("name")
+    } else if matches!(
+        node.kind(),
+        "type_spec" | "type_alias" | "const_spec" | "var_spec"
+    ) && !inside(node, "block")
     {
-        add_symbol(
-            symbols,
-            text(name, source),
-            node.start_position().row as u32 + 1,
-            if node.kind() == "type_spec" {
-                SymbolKind::Type
-            } else {
-                SymbolKind::Value
-            },
-        );
+        let kind = if matches!(node.kind(), "type_spec" | "type_alias") {
+            SymbolKind::Type
+        } else {
+            SymbolKind::Value
+        };
+        let mut c = node.walk();
+        for name in node.children_by_field_name("name", &mut c) {
+            let name_text = text(name, source);
+            if name.is_named() && name_text != "_" {
+                add_symbol(
+                    symbols,
+                    name_text,
+                    name.start_position().row as u32 + 1,
+                    kind,
+                );
+            }
+        }
     }
 
     if node.kind() == "import_spec"
@@ -777,6 +813,7 @@ fn visit_go(
         imports.push(Import {
             public: false,
             type_only: false,
+            inferred: false,
             alias: node
                 .child_by_field_name("name")
                 .map(|name| text(name, source))
@@ -893,7 +930,7 @@ fn visit_rust(
         if node.kind() == "function_item" && name == "main" {
             *has_main = true;
         }
-        if name != "tests" && !within_test_module(node, source) {
+        if !within_test_module(node, source) {
             add_symbol(
                 symbols,
                 name,
@@ -907,6 +944,12 @@ fn visit_rust(
                     SymbolKind::Value
                 },
             );
+            // A module is only a container: its file or its items carry the finding.
+            if node.kind() == "mod_item"
+                && let Some(symbol) = symbols.last_mut()
+            {
+                symbol.contract = true;
+            }
         }
     }
 
@@ -930,7 +973,10 @@ fn visit_rust(
             )
         }) {
             let raw = text(attribute, source);
-            if raw == "#[test]" || raw.contains("::test]") || raw.starts_with("#[rstest") {
+            if matches!(raw.as_str(), "#[test]" | "#[bench]")
+                || raw.contains("::test]")
+                || raw.starts_with("#[rstest")
+            {
                 contract = true;
             }
             previous = attribute.prev_named_sibling();
@@ -961,8 +1007,14 @@ fn visit_rust(
         }
     }
 
-    if node.kind() == "scoped_identifier" && !inside(node, "use_declaration") {
-        let raw = text(node, source);
+    let paths = if node.kind() == "scoped_identifier" && !inside(node, "use_declaration") {
+        vec![(text(node, source), node.start_position().row)]
+    } else if node.kind() == "token_tree" {
+        token_paths(node, source)
+    } else {
+        Vec::new()
+    };
+    for (raw, row) in paths {
         let first = raw.split("::").next().unwrap_or("");
         if !matches!(first, "std" | "core" | "alloc")
             && first
@@ -973,12 +1025,31 @@ fn visit_rust(
             imports.push(Import {
                 public: false,
                 type_only: false,
+                inferred: node.kind() == "token_tree",
                 alias: None,
                 raw,
-                line: node.start_position().row as u32 + 1,
+                line: row as u32 + 1,
                 kind: ImportKind::RustUse,
             });
         }
+    }
+    if node.kind() == "extern_crate_declaration"
+        && let Some(name) = node.child_by_field_name("name")
+        && name.kind() != "self"
+    {
+        let raw = text(name, source);
+        imports.push(Import {
+            public: false,
+            type_only: false,
+            inferred: false,
+            alias: Some(
+                node.child_by_field_name("alias")
+                    .map_or_else(|| raw.clone(), |n| text(n, source)),
+            ),
+            raw,
+            line: node.start_position().row as u32 + 1,
+            kind: ImportKind::RustUse,
+        });
     }
 
     if node.kind() == "mod_item"
@@ -992,6 +1063,7 @@ fn visit_rust(
                     .any(|n| n.kind() == "visibility_modifier" && text(n, source) == "pub")
             },
             type_only: false,
+            inferred: false,
             alias: None,
             raw: text(name, source),
             line: node.start_position().row as u32 + 1,
@@ -1006,6 +1078,7 @@ fn visit_rust(
             imports.push(Import {
                 public: false,
                 type_only: false,
+                inferred: false,
                 alias: Some(alias),
                 raw,
                 line: node.start_position().row as u32 + 1,
@@ -1013,6 +1086,36 @@ fn visit_rust(
             });
         }
     }
+}
+
+/// Paths such as `serde::Deserialize` inside macro and attribute arguments, which the
+/// grammar leaves as flat tokens.
+fn token_paths(tree: Node<'_>, source: &[u8]) -> Vec<(String, usize)> {
+    let mut c = tree.walk();
+    let tokens: Vec<_> = tree.children(&mut c).collect();
+    let mut paths = Vec::new();
+    let mut i = 0;
+    while i < tokens.len() {
+        let start = i;
+        while tokens.get(i + 1).is_some_and(|n| n.kind() == "::")
+            && tokens.get(i + 2).is_some_and(|n| n.is_named())
+        {
+            i += 2;
+        }
+        // A leading `::` continues `$crate::path` or another path already skipped.
+        if i > start
+            && matches!(
+                tokens[start].kind(),
+                "identifier" | "crate" | "self" | "super"
+            )
+            && (start == 0 || tokens[start - 1].kind() != "::")
+        {
+            let raw = tokens[start..=i].iter().map(|n| text(*n, source)).collect();
+            paths.push((raw, tokens[start].start_position().row));
+        }
+        i += 1;
+    }
+    paths
 }
 
 fn within_test_module(node: Node<'_>, source: &[u8]) -> bool {
@@ -1229,6 +1332,7 @@ fn resources(
                     imports.push(Import {
                         public: false,
                         type_only: false,
+                        inferred: false,
                         alias: None,
                         raw,
                         line: node.start_position().row as u32 + 1,

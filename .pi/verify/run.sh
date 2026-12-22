@@ -16,6 +16,8 @@ tmp=$(mktemp)
 stage=$(mktemp -d)
 trap 'rm -rf "$tmp" "$stage"' EXIT
 
+# The default parser-only scan is what most users run, so it must be clean too.
+target/release/deadwood . --max-tokens 2000 >/dev/null
 target/release/deadwood . --semantic-go --max-tokens 2000 --fail-on high >"$tmp"
 python3 tests/compare_knip.py
 
