@@ -87,7 +87,8 @@ Imported non-source files (CSS, JSON, `?raw`/`?url` assets) resolve when they
 exist, and packages loaded by an imported stylesheet count as used. Components
 without a configured compiler stay unresolved because they can hide imports.
 Declarations in generated Go files, Go test harnesses, exported receiver methods, Rust trait implementations/tests and LÖVE callbacks are conservatively
-preserved.
+preserved. So are Rust items exported by attributes such as `#[no_mangle]`,
+`#[wasm_bindgen]`, `#[napi]` and `#[pyfunction]`.
 
 Rust receiver types are not inferred, so a method counts as used when any
 reachable file calls a method of that name. Paths such as `Store::open` match

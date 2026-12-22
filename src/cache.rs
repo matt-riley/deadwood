@@ -6,7 +6,7 @@ use std::{
     hash::{Hash, Hasher},
     path::Path,
 };
-const VERSION: u32 = 10;
+const VERSION: u32 = 11;
 #[derive(Serialize, Deserialize)]
 struct Cached {
     version: u32,

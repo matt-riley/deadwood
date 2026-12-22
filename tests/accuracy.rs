@@ -566,3 +566,88 @@ fn rust_paths_follow_reexports_to_the_definition() {
         r.findings
     );
 }
+
+#[test]
+fn rust_items_exported_by_attributes_are_not_reported() {
+    let f = Fixture::new(&[
+        ("Cargo.toml", CARGO),
+        (
+            "src/main.rs",
+            r##"mod js; mod node; mod py; fn main() {}
+#[no_mangle] pub extern "C" fn c_entry() {}
+#[unsafe(no_mangle)] pub extern "C" fn c_unsafe() {}
+#[unsafe(export_name = "other")] pub fn c_named() {}
+#[cfg_attr(all(unix, windows), inline, no_mangle)] pub fn c_maybe() {}
+#[global_allocator] static ALLOC: u8 = 1;
+/// Mentions #[no_mangle].
+#[doc = "no_mangle"] #[cfg_attr(no_mangle, inline)] #[deprecated(note = "x, no_mangle")] fn plain() {}
+static SPARE: u8 = 1;"##,
+        ),
+        (
+            "src/js.rs",
+            r#"use wasm_bindgen::prelude::*;
+#[wasm_bindgen(typescript_custom_section)] const TYPES: &str = "";
+#[wasm_bindgen(js_name = other)] pub fn js_free() {}
+#[wasm_bindgen] pub struct Js;
+#[wasm_bindgen]
+impl Js {
+    #[wasm_bindgen(getter)] pub fn getter(&self) {}
+    pub fn implied(&self) {}
+    fn private(&self) {}
+}
+impl Js { pub fn internal(&self) {} }"#,
+        ),
+        (
+            "src/node.rs",
+            "#[napi_derive::napi] pub struct Node;\n#[napi]\nimpl Node {\n    /// Docs.\n    #[napi]\n    pub fn marked(&self) {}\n    pub fn unmarked(&self) {}\n}",
+        ),
+        (
+            "src/py.rs",
+            "#[pyclass] struct Py;\n#[pymethods]\nimpl Py { fn method(&self) {} }\nimpl Py { fn rust_only(&self) {} }\n#[pyfunction] fn py_free() {}\n#[pymodule] fn module() {}",
+        ),
+    ]);
+    let r = f.report();
+    let mut found = kinds(&r, "unused_symbol");
+    found.sort();
+    assert_eq!(
+        found,
+        [
+            "SPARE",
+            "internal",
+            "plain",
+            "private",
+            "rust_only",
+            "unmarked"
+        ],
+        "{:?}",
+        r.findings
+    );
+}
+
+#[test]
+fn rust_names_captured_by_format_strings_are_used() {
+    let f = Fixture::new(&[
+        ("Cargo.toml", CARGO),
+        (
+            "src/main.rs",
+            r##"const HOST: &str = ""; const RAW: u8 = 1; const WIDTH: usize = 1; const PLACES: usize = 1; const NESTED: u8 = 1;
+const ESCAPED: u8 = 1; const PLAIN: u8 = 1; const SPACED: u8 = 1; const local: u8 = 1; const a0: u8 = 1;
+fn main() {
+    let local = 2;
+    println!("{HOST}/{:?}", 1);
+    let _ = format!(r#"{RAW:?} {local:>WIDTH$.PLACES$} \{NESTED}"#);
+    println!("{{ESCAPED}} {{{NESTED}}} { SPACED } \u{a0} {0:PLAIN}", 1);
+    let _ = "{PLAIN}";
+}"##,
+        ),
+    ]);
+    let r = f.report();
+    let mut found = kinds(&r, "unused_symbol");
+    found.sort();
+    assert_eq!(
+        found,
+        ["ESCAPED", "PLAIN", "SPACED", "a0", "local"],
+        "{:?}",
+        r.findings
+    );
+}

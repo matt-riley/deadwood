@@ -974,7 +974,13 @@ fn visit_rust(
 
     if matches!(
         node.kind(),
-        "function_item" | "trait_item" | "struct_item" | "enum_item" | "type_item" | "const_item"
+        "function_item"
+            | "trait_item"
+            | "struct_item"
+            | "enum_item"
+            | "type_item"
+            | "const_item"
+            | "static_item"
     ) {
         let mut contract = inside(node, "trait_item");
         let mut ancestor = node.parent();
@@ -984,21 +990,30 @@ fn visit_rust(
             }
             ancestor = parent.parent();
         }
-        let mut previous = node.prev_named_sibling();
-        while let Some(attribute) = previous.filter(|n| {
-            matches!(
-                n.kind(),
-                "attribute_item" | "line_comment" | "block_comment"
-            )
-        }) {
-            let raw = text(attribute, source);
+        for raw in attributes(node, source) {
             if matches!(raw.as_str(), "#[test]" | "#[bench]")
                 || raw.contains("::test]")
                 || raw.starts_with("#[rstest")
+                || attribute_names(&raw).iter().any(|name| exports_item(name))
             {
                 contract = true;
             }
-            previous = attribute.prev_named_sibling();
+        }
+        // Some bindings export every method of an annotated `impl`.
+        if let Some(block) = node
+            .parent()
+            .and_then(|list| list.parent())
+            .filter(|n| n.kind() == "impl_item")
+        {
+            let mut c = node.walk();
+            let public = node
+                .named_children(&mut c)
+                .any(|n| n.kind() == "visibility_modifier" && text(n, source) == "pub");
+            contract |= attributes(block, source).iter().any(|raw| {
+                attribute_names(raw)
+                    .iter()
+                    .any(|name| name == "pymethods" || name == "wasm_bindgen" && public)
+            });
         }
         if let Some(name) = node.child_by_field_name("name") {
             let name = text(name, source);
@@ -1060,6 +1075,16 @@ fn visit_rust(
             }
         }
         attribute_paths.retain(|(raw, _)| raw.contains("::"));
+    }
+    if matches!(node.kind(), "string_literal" | "raw_string_literal")
+        && inside(node, "token_tree")
+        && !inside(node, "attribute_item")
+    {
+        symbol_references.extend(
+            format_captures(&text(node, source))
+                .into_iter()
+                .filter(|name| !name_shadowed(node, name, source, Language::Rust)),
+        );
     }
 
     let paths = if node.kind() == "scoped_identifier" && !inside(node, "use_declaration") {
@@ -1250,6 +1275,120 @@ fn token_members(tree: Node<'_>, source: &[u8]) -> Vec<MemberReference> {
         });
     }
     members
+}
+
+/// Names that a format string captures from its scope: `{NAME}`, `{NAME:?}`, `{0:WIDTH$}`.
+fn format_captures(literal: &str) -> Vec<String> {
+    let identifier = |s: &str| {
+        s.starts_with(|c: char| c.is_alphabetic() || c == '_')
+            && s.chars().all(|c| c.is_alphanumeric() || c == '_')
+    };
+    let mut names = Vec::new();
+    let mut rest = literal;
+    while let Some(start) = rest.find('{') {
+        let unicode = rest[..start].ends_with("\\u");
+        rest = &rest[start + 1..];
+        if let Some(escaped) = rest.strip_prefix('{') {
+            rest = escaped;
+            continue;
+        }
+        let Some(end) = rest
+            .find(['{', '}'])
+            .filter(|end| !unicode && rest[*end..].starts_with('}'))
+        else {
+            continue;
+        };
+        let (name, spec) = rest[..end].split_once(':').unwrap_or((&rest[..end], ""));
+        names.push(name.trim_end());
+        // Width and precision are the names before each `$`.
+        names.extend(spec.split('$').rev().skip(1).map(|part| {
+            let start = part
+                .rfind(|c: char| !c.is_alphanumeric() && c != '_')
+                .map_or(0, |i| {
+                    i + part[i..].chars().next().map_or(1, char::len_utf8)
+                });
+            &part[start..]
+        }));
+        rest = &rest[end + 1..];
+    }
+    names
+        .into_iter()
+        .filter(|name| identifier(name))
+        .map(str::to_string)
+        .collect()
+}
+
+/// The attributes written directly above an item.
+fn attributes(node: Node<'_>, source: &[u8]) -> Vec<String> {
+    let mut found = Vec::new();
+    let mut previous = node.prev_named_sibling();
+    while let Some(sibling) = previous.filter(|n| {
+        matches!(
+            n.kind(),
+            "attribute_item" | "line_comment" | "block_comment"
+        )
+    }) {
+        if sibling.kind() == "attribute_item" {
+            found.push(text(sibling, source));
+        }
+        previous = sibling.prev_named_sibling();
+    }
+    found
+}
+
+/// The attribute macros applied by `#[...]`, looking through `unsafe(...)` and `cfg_attr(...)`.
+fn attribute_names(raw: &str) -> Vec<String> {
+    let raw = raw.trim();
+    let raw = raw
+        .strip_prefix("#[")
+        .and_then(|s| s.strip_suffix(']'))
+        .unwrap_or(raw)
+        .trim();
+    let path = raw.split(['(', '=', '[', '{']).next().unwrap_or(raw).trim();
+    let arguments = raw[path.len()..]
+        .trim()
+        .strip_prefix('(')
+        .and_then(|s| s.strip_suffix(')'));
+    match (path, arguments) {
+        ("unsafe", Some(inner)) => attribute_names(inner),
+        ("cfg_attr", Some(inner)) => {
+            let mut depth = 0;
+            inner
+                .split(|c| {
+                    match c {
+                        '(' => depth += 1,
+                        ')' => depth -= 1,
+                        _ => {}
+                    }
+                    c == ',' && depth == 0
+                })
+                .skip(1)
+                .flat_map(attribute_names)
+                .collect()
+        }
+        _ => vec![path.rsplit("::").next().unwrap_or(path).trim().to_string()],
+    }
+}
+
+/// Whether an attribute hands an item to a linker, runtime or another language.
+fn exports_item(name: &str) -> bool {
+    matches!(
+        name,
+        "no_mangle"
+            | "export_name"
+            | "used"
+            | "global_allocator"
+            | "panic_handler"
+            | "proc_macro"
+            | "proc_macro_attribute"
+            | "proc_macro_derive"
+            | "napi"
+            | "wasm_bindgen"
+            | "wasm_bindgen_test"
+            | "pyclass"
+            | "pyfunction"
+            | "pymodule"
+    )
 }
 
 /// Function paths that serde attributes name in strings.
@@ -1551,7 +1690,11 @@ fn resources(
     }
 }
 fn shadowed(node: Node<'_>, source: &[u8], language: Language) -> bool {
-    let name = text(node, source);
+    name_shadowed(node, &text(node, source), source, language)
+}
+
+/// Whether a local binding hides `name` at `node`.
+fn name_shadowed(node: Node<'_>, name: &str, source: &[u8], language: Language) -> bool {
     fn declared(
         node: Node<'_>,
         position: usize,
@@ -1611,7 +1754,7 @@ fn shadowed(node: Node<'_>, source: &[u8], language: Language) -> bool {
             let mut c = scope.walk();
             if scope
                 .named_children(&mut c)
-                .any(|child| declared(child, node.start_byte(), source, language, &name))
+                .any(|child| declared(child, node.start_byte(), source, language, name))
             {
                 return true;
             }
