@@ -456,3 +456,113 @@ fn rust_associated_types_do_not_alias_other_types() {
     // `Inner` really is an alias, even though it sits inside a trait implementation.
     assert_eq!(found, ["build", "open"], "{:?}", r.findings);
 }
+
+#[test]
+fn rust_items_in_parent_modules_are_used_by_children() {
+    let f = Fixture::new(&[
+        ("Cargo.toml", CARGO),
+        (
+            "src/main.rs",
+            "mod store; mod shell; mod odd; fn main() { store::child::run(); shell::fish::run(); odd::run() }",
+        ),
+        (
+            "src/store.rs",
+            "pub mod child; mod policy;\nconst LIMIT: u8 = 1;\nfn helper() {}\nfn direct() {}\nfn named() {}\nfn idle() {}\nstruct Conf;",
+        ),
+        (
+            "src/store/child.rs",
+            "use super::*; use super::named;\npub fn run() { let _ = (LIMIT, Conf); helper(); super::direct(); named(); policy::apply(); let idle = 1; println!(\"{}\", idle); }",
+        ),
+        (
+            "src/store/policy.rs",
+            "pub(super) fn apply() {}\npub(super) fn spare() {}",
+        ),
+        (
+            "src/shell/mod.rs",
+            "pub mod fish;\nstatic NAMES: &str = \"\";\nstatic OTHER: &str = \"\";",
+        ),
+        (
+            "src/shell/fish.rs",
+            "pub fn run() { println!(\"{}\", super::NAMES); }",
+        ),
+        (
+            "src/odd.rs",
+            "#[path = \"elsewhere/part.rs\"] mod part;\nfn above() {}\npub fn run() { part::go() }",
+        ),
+        ("src/elsewhere/part.rs", "pub fn go() { super::above() }"),
+    ]);
+    let r = f.report();
+    assert!(r.complete && r.summary.unresolved == 0, "{:?}", r.findings);
+    let mut found = kinds(&r, "unused_symbol");
+    found.sort();
+    assert_eq!(found, ["OTHER", "idle", "spare"], "{:?}", r.findings);
+}
+
+#[test]
+fn inline_rust_modules_do_not_use_the_parent_files_items() {
+    let f = Fixture::new(&[
+        ("Cargo.toml", CARGO),
+        (
+            "src/main.rs",
+            "mod store; fn main() { store::child::run() }",
+        ),
+        ("src/store.rs", "pub mod child;\nfn same() {}\nfn glob() {}"),
+        (
+            "src/store/child.rs",
+            "pub fn run() { inner::go() }\nfn same() {} fn glob() {}\nmod inner { use super::*; pub fn go() { super::same(); glob() } }",
+        ),
+    ]);
+    let r = f.report();
+    let found: Vec<_> = r
+        .findings
+        .iter()
+        .map(|f| (f.file.as_str(), f.name.as_str()))
+        .collect();
+    assert_eq!(
+        found,
+        [("src/store.rs", "glob"), ("src/store.rs", "same")],
+        "{:?}",
+        r.findings
+    );
+}
+
+#[test]
+fn rust_paths_follow_reexports_to_the_definition() {
+    let f = Fixture::new(&[
+        ("Cargo.toml", CARGO),
+        (
+            "src/main.rs",
+            "mod matcher; mod user; mod wire; fn main() { let request = user::run(); wire::request(request) }",
+        ),
+        (
+            "src/matcher.rs",
+            "mod kind; mod deep; mod looped; pub use kind::kind_utils; pub use kind as renamed; pub use deep::*; pub use looped::*;",
+        ),
+        (
+            "src/matcher/kind.rs",
+            "pub mod kind_utils {\n    pub fn matching() {}\n    pub fn unmatched() {}\n}\npub fn free() {}",
+        ),
+        (
+            "src/matcher/deep.rs",
+            "pub fn buried() {}\npub fn forgotten() {}",
+        ),
+        ("src/matcher/looped.rs", "pub use super::*;"),
+        (
+            "src/user.rs",
+            "use crate::matcher::{kind_utils, renamed};\npub fn run() -> u8 { kind_utils::matching(); renamed::free(); crate::matcher::buried(); 1 }",
+        ),
+        (
+            "src/wire.rs",
+            "pub fn request(_: u8) {}\npub fn unsent() {}",
+        ),
+    ]);
+    let r = f.report();
+    let mut found = kinds(&r, "unused_symbol");
+    found.sort();
+    assert_eq!(
+        found,
+        ["forgotten", "unmatched", "unsent"],
+        "{:?}",
+        r.findings
+    );
+}
