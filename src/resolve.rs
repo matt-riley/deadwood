@@ -589,7 +589,9 @@ fn rust_associated_uses<'a>(
             file.symbols
                 .iter()
                 .filter(|s| {
-                    s.kind == crate::model::SymbolKind::Type
+                    // `type Error = ...` in an `impl` is only reachable as `Self::Error`.
+                    s.owner.is_none()
+                        && s.kind == crate::model::SymbolKind::Type
                         && lines
                             .get(s.line.saturating_sub(1) as usize)
                             .is_some_and(|line| line.contains(&format!("type {}", s.name)))

@@ -68,7 +68,7 @@ pub struct ExportAlias {
 pub struct SymbolDefinition {
     #[serde(default)]
     pub contract: bool,
-    /// The type whose inherent Rust `impl` holds this item.
+    /// The type or trait whose Rust `impl` or `trait` block directly holds this item.
     #[serde(default)]
     pub owner: Option<String>,
     pub name: String,

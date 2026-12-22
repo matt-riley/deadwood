@@ -400,3 +400,59 @@ fn rust_attribute_paths_and_trait_items_are_used() {
     found.sort();
     assert_eq!(found, ["idle", "spare"], "{:?}", r.findings);
 }
+
+#[test]
+fn rust_module_paths_in_macros_are_not_calls_on_unknown_types() {
+    let f = Fixture::new(&[
+        ("Cargo.toml", CARGO),
+        (
+            "src/main.rs",
+            "mod store; mod user;\nfn one() -> u8 { 1 }\nfn three() -> u8 { 3 }\nfn four() -> u8 { 4 }\nfn main() { user::run() }",
+        ),
+        (
+            "src/store.rs",
+            "pub struct Store<T>(T);\nimpl<T> Store<T> {\n    pub fn one() {}\n    pub fn two() {}\n    pub fn three() {}\n    pub fn four() {}\n    pub fn five() {}\n    pub fn by_macro() {}\n    pub fn generic() -> u8 { 1 }\n}",
+        ),
+        (
+            "src/user.rs",
+            "fn two() -> u8 { 2 }\nmacro_rules! call { ($t:ident) => { $t::by_macro(); $crate::three(); } }\npub fn run() { println!(\"{} {} {} {}\", crate::one(), self::two(), super::four(), ::five::five()); println!(\"{}\", Thing::<u8>::generic()); call!(Thing); }",
+        ),
+    ]);
+    let r = f.report();
+    let methods: Vec<_> = r
+        .findings
+        .iter()
+        .filter(|f| f.kind == "unused_symbol" && f.file == "src/store.rs")
+        .map(|f| f.name.as_str())
+        .collect();
+    for name in ["one", "two", "three", "four", "five"] {
+        assert!(methods.contains(&name), "{name}: {:?}", r.findings);
+    }
+    for name in ["by_macro", "generic"] {
+        assert!(!methods.contains(&name), "{name}: {:?}", r.findings);
+    }
+}
+
+#[test]
+fn rust_associated_types_do_not_alias_other_types() {
+    let f = Fixture::new(&[
+        ("Cargo.toml", CARGO),
+        (
+            "src/main.rs",
+            "mod store; mod user; fn main() { user::run() }",
+        ),
+        (
+            "src/store.rs",
+            "pub struct Store; impl Store { pub fn build() {} pub fn open() {} pub fn local() {} }",
+        ),
+        (
+            "src/user.rs",
+            "struct Error; struct Item; struct Policy;\ntrait Source { type Item; }\nimpl Source for Policy { type Item = u8; }\nimpl Error { fn build() {} } impl Item { fn open() {} }\nimpl std::str::FromStr for Policy {\n    type Err = Error;\n    fn from_str(_: &str) -> Result<Self, Error> { type Inner = u8; Inner::local(); Err(Error) }\n}\nimpl TryFrom<u8> for Policy {\n    type Error = Error;\n    fn try_from(_: u8) -> Result<Self, Error> { Err(Error) }\n}\npub fn run() { Error::build(); Item::open(); }",
+        ),
+    ]);
+    let r = f.report();
+    let mut found = kinds(&r, "unused_symbol");
+    found.sort();
+    // `Inner` really is an alias, even though it sits inside a trait implementation.
+    assert_eq!(found, ["build", "open"], "{:?}", r.findings);
+}

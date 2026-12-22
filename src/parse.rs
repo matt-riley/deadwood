@@ -936,7 +936,7 @@ fn visit_rust(
         if !within_test_module(node, source) {
             add_symbol(
                 symbols,
-                name,
+                name.clone(),
                 node.start_position().row as u32 + 1,
                 if matches!(
                     node.kind(),
@@ -956,10 +956,14 @@ fn visit_rust(
             if let Some(block) = node
                 .parent()
                 .and_then(|list| list.parent())
-                .filter(|n| n.kind() == "impl_item" && n.child_by_field_name("trait").is_none())
-                && let Some(symbol) = symbols.last_mut()
+                .filter(|n| matches!(n.kind(), "impl_item" | "trait_item"))
+                && let Some(symbol) = symbols.last_mut().filter(|s| s.name == name)
             {
-                symbol.owner = impl_type(block, source);
+                symbol.owner = if block.kind() == "impl_item" {
+                    impl_type(block, source)
+                } else {
+                    block.child_by_field_name("name").map(|n| text(n, source))
+                };
             }
         }
     }
@@ -1185,11 +1189,19 @@ fn token_members(tree: Node<'_>, source: &[u8]) -> Vec<MemberReference> {
             {
                 String::new()
             }
-            "::" => window
-                .checked_sub(2)
-                .map(|i| tokens[i])
-                .filter(|n| n.kind() == "identifier" || n.kind() == "self")
-                .map_or_else(String::new, |n| self_type(text(n, source), tree, source)),
+            "::" => {
+                let Some(previous) = window.checked_sub(2).map(|i| tokens[i]) else {
+                    continue;
+                };
+                match previous.kind() {
+                    "identifier" => self_type(text(previous, source), tree, source),
+                    // The type is behind generic arguments or a macro parameter.
+                    ">" | ">>" => String::new(),
+                    "metavariable" if text(previous, source) != "$crate" => String::new(),
+                    // `crate`, `self`, `super` and a leading `::` name modules, not types.
+                    _ => continue,
+                }
+            }
             _ => continue,
         };
         members.push(MemberReference {
