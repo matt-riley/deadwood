@@ -483,9 +483,18 @@ fn collect_edges(
     package_uses: &mut Vec<PackageUse>,
     unresolved: &mut Vec<Unresolved>,
 ) {
+    let modules = RustModules::new(project);
     for (source, file) in project.files.iter().enumerate() {
         if file.is_test && !project.config.include_tests {
             continue;
+        }
+        if file.language == Language::Rust {
+            // These only add uses: a name that also matches a crate must not hide that crate.
+            for target in modules.definitions(source) {
+                if target != source && !edges[source].contains(&target) {
+                    edges[source].push(target);
+                }
+            }
         }
         for import in &file.imports {
             let local_ts =
@@ -645,7 +654,12 @@ fn native_usage(
             .count()
             > own_definitions;
         let used_elsewhere = project.files.iter().enumerate().any(|(source, consumer)| {
-            if source == index || !reachable[source] || consumer.language != file.language {
+            // Associated items are matched by call and type instead, not by any mention.
+            if source == index
+                || !reachable[source]
+                || consumer.language != file.language
+                || symbol.owner.is_some()
+            {
                 return false;
             }
             if file.language == Language::Go && consumer.path.parent() == file.path.parent() {
@@ -1113,6 +1127,132 @@ fn rust_root_item(project: &Project, source: usize, name: &str, dir: &Path) -> V
         }));
     }
     found
+}
+
+/// The module tree declared by `mod name;` items.
+struct RustModules<'a> {
+    project: &'a Project,
+    children: HashMap<(usize, &'a str), Vec<usize>>,
+    parents: HashMap<usize, Vec<usize>>,
+}
+
+impl<'a> RustModules<'a> {
+    fn new(project: &'a Project) -> Self {
+        let mut children = HashMap::new();
+        let mut parents: HashMap<_, Vec<_>> = HashMap::new();
+        for (index, file) in project.files.iter().enumerate() {
+            for import in &file.imports {
+                if import.kind != ImportKind::RustModule {
+                    continue;
+                }
+                let targets = resolve_import(project, index, &import.raw, import.kind);
+                for target in &targets {
+                    parents.entry(*target).or_default().push(index);
+                }
+                children.insert((index, import.raw.as_str()), targets);
+            }
+        }
+        Self {
+            project,
+            children,
+            parents,
+        }
+    }
+
+    /// Files defining what the paths in `source` name, following globs and re-exports.
+    fn definitions(&self, source: usize) -> HashSet<usize> {
+        let mut found = HashSet::new();
+        let mut seen = HashSet::new();
+        for import in &self.project.files[source].imports {
+            if import.kind == ImportKind::RustUse {
+                let path: Vec<_> = import.raw.split("::").collect();
+                self.follow(source, &path, source, &mut seen, &mut found);
+            }
+        }
+        found
+    }
+
+    fn follow(
+        &self,
+        file: usize,
+        path: &[&'a str],
+        origin: usize,
+        seen: &mut HashSet<(usize, Vec<&'a str>)>,
+        found: &mut HashSet<usize>,
+    ) {
+        // Re-exports can refer to each other, growing the path each time round.
+        if path.len() > 16 || !seen.insert((file, path.to_vec())) {
+            return;
+        }
+        let Some((name, rest)) = path.split_first() else {
+            found.insert(file);
+            return;
+        };
+        let modules = match *name {
+            "self" => vec![file],
+            "super" => self.parents.get(&file).cloned().unwrap_or_default(),
+            "crate" => self.roots(file),
+            _ => self
+                .children
+                .get(&(file, *name))
+                .cloned()
+                .unwrap_or_default(),
+        };
+        if !modules.is_empty() || matches!(*name, "self" | "super" | "crate") {
+            for module in modules {
+                self.follow(module, rest, origin, seen, found);
+            }
+            return;
+        }
+        let record = &self.project.files[file];
+        let uses = record.imports.iter().filter(|i| {
+            // Uses inside a body or inline module are only in scope for that file's own paths.
+            i.kind == ImportKind::RustUse && i.alias.is_some() && (!i.nested || file == origin)
+        });
+        let (globs, named): (Vec<_>, Vec<_>) = uses.partition(|i| i.raw.ends_with('*'));
+        if *name == "*" {
+            found.insert(file);
+        } else {
+            let mut matched = record.symbols.iter().any(|s| s.name == *name);
+            if matched {
+                found.insert(file);
+            }
+            for import in named {
+                if import.alias.as_deref() == Some(*name) {
+                    matched = true;
+                    let path: Vec<_> = import.raw.split("::").chain(rest.iter().copied()).collect();
+                    self.follow(file, &path, origin, seen, found);
+                }
+            }
+            if matched {
+                return;
+            }
+        }
+        for glob in globs {
+            let prefix = glob.raw.trim_end_matches('*').trim_end_matches("::");
+            let path: Vec<_> = prefix
+                .split("::")
+                .filter(|part| !part.is_empty())
+                .chain(path.iter().copied())
+                .collect();
+            self.follow(file, &path, origin, seen, found);
+        }
+    }
+
+    fn roots(&self, file: usize) -> Vec<usize> {
+        let mut seen = HashSet::new();
+        let mut roots = Vec::new();
+        let mut stack = vec![file];
+        while let Some(index) = stack.pop() {
+            if seen.insert(index) {
+                match self.parents.get(&index) {
+                    Some(parents) => stack.extend(parents),
+                    None => roots.push(index),
+                }
+            }
+        }
+        roots
+    }
 }
 
 fn rust_candidates(

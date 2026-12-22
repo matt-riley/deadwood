@@ -913,8 +913,12 @@ fn visit_rust(
     if matches!(
         node.kind(),
         "identifier" | "type_identifier" | "field_identifier"
-    ) && !shadowed(node, source, Language::Rust)
+    ) && (node
+        .parent()
+        .is_some_and(|p| p.kind() == "scoped_identifier")
+        || !shadowed(node, source, Language::Rust))
     {
+        // A path such as `socket::request` never names a local variable.
         symbol_references.push(text(node, source));
     }
     if matches!(
@@ -1037,6 +1041,9 @@ fn visit_rust(
         });
     }
     let mut attribute_paths = Vec::new();
+    if node.kind() == "token_repetition" {
+        member_references.extend(token_members(node, source));
+    }
     if node.kind() == "token_tree" {
         member_references.extend(token_members(node, source));
         if inside(node, "attribute_item") {
@@ -1064,6 +1071,7 @@ fn visit_rust(
         Vec::new()
     };
     for (raw, row) in paths {
+        let raw = file_path(raw, node, source);
         let first = raw.split("::").next().unwrap_or("");
         if !matches!(first, "std" | "core" | "alloc")
             && first
@@ -1127,6 +1135,7 @@ fn visit_rust(
         && let Some(argument) = node.child_by_field_name("argument")
     {
         for (raw, alias) in rust_use(argument, "", source) {
+            let raw = file_path(raw, node, source);
             imports.push(Import {
                 public: false,
                 type_only: false,
@@ -1139,6 +1148,37 @@ fn visit_rust(
             });
         }
     }
+}
+
+/// Rewrites a `self` or `super` path inside inline modules to be relative to the file.
+fn file_path(raw: String, node: Node<'_>, source: &[u8]) -> String {
+    let mut parts = raw.split("::").peekable();
+    if !matches!(parts.peek(), Some(&"self" | &"super")) {
+        return raw;
+    }
+    let mut modules = Vec::new();
+    let mut current = node.parent();
+    while let Some(parent) = current {
+        if parent.kind() == "mod_item"
+            && let Some(name) = parent.child_by_field_name("name")
+        {
+            modules.insert(0, text(name, source));
+        }
+        current = parent.parent();
+    }
+    if modules.is_empty() {
+        return raw;
+    }
+    parts.next_if_eq(&"self");
+    while !modules.is_empty() && parts.next_if_eq(&"super").is_some() {
+        modules.pop();
+    }
+    let mut path = modules;
+    if !path.is_empty() || parts.peek() != Some(&"super") {
+        path.insert(0, "self".into());
+    }
+    path.extend(parts.map(str::to_string));
+    path.join("::")
 }
 
 /// Paths such as `serde::Deserialize` inside macro and attribute arguments, which the
