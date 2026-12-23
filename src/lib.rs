@@ -1,3 +1,4 @@
+pub mod baseline;
 pub mod cache;
 pub mod conditions;
 pub mod discover;
@@ -12,3 +13,4 @@ pub mod report;
 pub mod resolve;
 pub mod scope;
 pub mod semantic;
+pub mod since;

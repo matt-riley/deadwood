@@ -326,3 +326,385 @@ fn preprocessors_that_predate_ids_still_work() {
     assert_eq!(ids(&stripped), ids(&report));
     assert_eq!(stripped["summary"], report["summary"]);
 }
+
+fn names(report: &Value) -> Vec<&str> {
+    findings(report)
+        .iter()
+        .map(|f| f["name"].as_str().unwrap())
+        .collect()
+}
+fn fails(f: &Fixture, args: &[&str], message: &str) {
+    let output = deadwood(f.path(), &[&["."], args].concat());
+    assert_eq!(output.status.code(), Some(2), "{args:?}");
+    assert!(output.stdout.is_empty(), "{args:?}");
+    let error = stderr(&output);
+    assert!(error.contains(message), "{args:?}: {error}");
+}
+
+#[test]
+fn a_baseline_hides_recorded_findings_until_something_new_appears() {
+    let f = mixed();
+    let all = findings(&scan(&f, &[], 1)).len();
+    let recorded = scan(&f, &["--write-baseline", "baseline.json"], 0);
+    assert_eq!(recorded["baseline"]["suppressed"], all);
+    let text = std::fs::read_to_string(f.path().join("baseline.json")).unwrap();
+    let saved: Value = serde_json::from_str(&text).unwrap();
+    assert_eq!(saved["v"], 1);
+    let keys = |v: &Value| ["file", "kind", "name"].map(|key| v[key].as_str().unwrap().to_string());
+    let entries: Vec<_> = saved["findings"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(keys)
+        .collect();
+    assert_eq!(entries.len(), all);
+    assert!(entries.is_sorted());
+    assert_eq!(text.lines().count(), all + 5, "one line for each finding");
+
+    let clean = scan(&f, &["--baseline", "baseline.json", "--fail-on", "warn"], 0);
+    assert!(findings(&clean).is_empty());
+    assert_eq!(clean["ok"], true);
+    assert_eq!(clean["summary"]["unused_files"], 0);
+    assert_eq!(clean["baseline"]["suppressed"], all);
+    assert_eq!(clean["baseline"]["stale"], 0);
+
+    f.write("src/leaf.ts", "\n\nexport const a = 1;\nexport { a as b };\nexport const spare = 2;\nexport const fresh = 3;\n");
+    let new = scan(&f, &["--baseline", "baseline.json"], 1);
+    assert_eq!(names(&new), ["fresh"]);
+    assert_eq!(
+        new["summary"]["by_kind"],
+        serde_json::json!({"unused_export": 1})
+    );
+
+    // Writing again brings the file up to date.
+    scan(&f, &["--write-baseline", "baseline.json"], 0);
+    scan(&f, &["--baseline", "baseline.json"], 0);
+}
+
+#[test]
+fn stale_entries_are_listed_only_when_they_are_certain() {
+    let f = mixed();
+    scan(&f, &["--write-baseline", "baseline.json"], 0);
+    std::fs::remove_file(f.path().join("src/dead.ts")).unwrap();
+    let report = scan(&f, &["--baseline", "baseline.json"], 0);
+    assert_eq!(report["baseline"]["stale"], 1);
+    let entry = &report["baseline"]["stale_entries"][0];
+    assert_eq!(entry["file"], "src/dead.ts");
+    let text = deadwood(
+        f.path(),
+        &[".", "--baseline", "baseline.json", "--format", "text"],
+    );
+    assert!(String::from_utf8_lossy(&text.stdout).contains("stale baseline entry"));
+
+    // Issue types that were not checked say nothing about their entries.
+    for args in [
+        &["--include", "unused_export"][..],
+        &["--exclude", "unused_file"],
+    ] {
+        let args = [&["--baseline", "baseline.json"], args].concat();
+        assert_eq!(scan(&f, &args, 0)["baseline"]["stale"], 0, "{args:?}");
+    }
+    f.write("src/leaf.ts", "export const a = ;");
+    let broken = scan(&f, &["--baseline", "baseline.json"], 2);
+    assert_eq!(broken["complete"], false);
+    assert_eq!(broken["baseline"]["stale"], 0);
+}
+
+#[test]
+fn stale_entries_give_way_to_findings_in_a_small_budget() {
+    let f = mixed();
+    for i in 0..40 {
+        f.write(&format!("src/gone{i}.ts"), "export const x = 1;");
+    }
+    scan(&f, &["--write-baseline", "baseline.json"], 0);
+    for i in 0..40 {
+        std::fs::remove_file(f.path().join(format!("src/gone{i}.ts"))).unwrap();
+    }
+    f.write("src/new.ts", "export const x = 1;");
+    let output = deadwood(
+        f.path(),
+        &[".", "--baseline", "baseline.json", "--max-tokens", "400"],
+    );
+    assert!(output.stdout.len() <= 1601);
+    let report = json(&output);
+    assert_eq!(names(&report), ["src/new.ts"]);
+    assert_eq!(report["baseline"]["stale"], 40);
+}
+
+#[test]
+fn unusable_baselines_are_errors_and_other_files_are_never_overwritten() {
+    let f = mixed();
+    fails(&f, &["--baseline", "missing.json"], "missing.json");
+    for text in ["", "{", "[]", r#"{"v":2,"findings":[]}"#, r#"{"v":1}"#] {
+        f.write("bad.json", text);
+        fails(&f, &["--baseline", "bad.json"], "bad.json");
+    }
+    let package = std::fs::read(f.path().join("package.json")).unwrap();
+    fails(&f, &["--write-baseline", "package.json"], "overwrite");
+    assert_eq!(
+        std::fs::read(f.path().join("package.json")).unwrap(),
+        package
+    );
+    for flag in [&["--fix"][..], &["--since", "HEAD"], &["--workspace", "."]] {
+        let args = [&["--write-baseline", "new.json"], flag].concat();
+        fails(&f, &args, "cannot be used with");
+    }
+    assert!(!f.path().join("new.json").exists());
+}
+
+#[test]
+fn fix_leaves_baselined_findings_alone() {
+    let f = mixed();
+    scan(&f, &["--write-baseline", "baseline.json"], 0);
+    let before = std::fs::read(f.path().join("package.json")).unwrap();
+    f.write(
+        "src/leaf.ts",
+        "export const a = 1;\nexport { a as b };\nexport const spare = 2;\nexport const fresh = 3;\n",
+    );
+    let fixed = scan(
+        &f,
+        &[
+            "--baseline",
+            "baseline.json",
+            "--fix",
+            "--allow-remove-files",
+        ],
+        0,
+    );
+    assert_eq!(fixed["fixes"].as_array().unwrap().len(), 1);
+    assert_eq!(fixed["fixes"][0]["names"], serde_json::json!(["fresh"]));
+    assert!(fixed["baseline"]["suppressed"].as_u64().unwrap() > 0);
+    assert_eq!(
+        std::fs::read(f.path().join("package.json")).unwrap(),
+        before
+    );
+    assert!(f.path().join("src/dead.ts").exists());
+    let leaf = std::fs::read_to_string(f.path().join("src/leaf.ts")).unwrap();
+    assert!(leaf.contains("export const spare") && leaf.contains("\nconst fresh"));
+}
+
+fn git(f: &Fixture, args: &[&str]) -> String {
+    let output = Command::new("git")
+        .current_dir(f.path())
+        .args(["-c", "user.name=t", "-c", "user.email=t@example.com"])
+        .args(["-c", "commit.gpgsign=false", "-c", "core.hooksPath="])
+        .args(args)
+        .env_remove("GIT_DIR")
+        .env_remove("GIT_WORK_TREE")
+        .env_remove("GIT_INDEX_FILE")
+        .output()
+        .unwrap();
+    assert!(output.status.success(), "{args:?}: {}", stderr(&output));
+    String::from_utf8_lossy(&output.stdout).trim().into()
+}
+fn commit(f: &Fixture) {
+    git(f, &["add", "-A"]);
+    git(f, &["commit", "-qm", "change"]);
+}
+/// A repository on `main` with an old unused file and export, and a branch checked out.
+fn repository() -> Fixture {
+    let f = Fixture::new(&[
+        ("package.json", "{}"),
+        (
+            "src/index.ts",
+            "import {a} from './leaf';\nimport {b} from './other';\nconsole.log(a, b);\n",
+        ),
+        (
+            "src/leaf.ts",
+            "export const a = 1;\nexport const old = 2;\n",
+        ),
+        (
+            "src/other.ts",
+            "export const b = 1;\nexport const older = 2;\n",
+        ),
+        ("src/dead.ts", "export const dead = 1;"),
+    ]);
+    git(&f, &["init", "-q", "-b", "main"]);
+    commit(&f);
+    git(&f, &["switch", "-qc", "feature"]);
+    f
+}
+
+#[test]
+fn since_reports_changed_files_and_what_the_changes_caused_elsewhere() {
+    let f = repository();
+    let clean = scan(&f, &["--since", "main"], 0);
+    assert!(findings(&clean).is_empty());
+    assert_eq!(clean["since"]["ref"], "main");
+    assert_eq!(
+        clean["since"]["merge_base"],
+        git(&f, &["rev-parse", "main"])
+    );
+    assert_eq!(clean["since"]["changed_files"], 0);
+    assert_eq!(clean["since"]["hidden"], 3);
+
+    // Removing the last use makes `b` unused in a file that did not change.
+    f.write(
+        "src/index.ts",
+        "import {a} from './leaf';\nimport './other';\nconsole.log(a);\n",
+    );
+    f.write("src/untracked name.ts", "export const x = 1;");
+    let status = git(&f, &["status", "--porcelain"]);
+    let report = scan(&f, &["--since", "main"], 1);
+    assert_eq!(names(&report), ["b", "src/untracked name.ts"]);
+    assert_eq!(report["since"]["changed_files"], 2);
+    assert_eq!(report["since"]["hidden"], 3);
+    assert_eq!(report["summary"]["unused_files"], 1);
+    assert_eq!(
+        git(&f, &["status", "--porcelain"]),
+        status,
+        "nothing touched"
+    );
+    scan(&f, &["--since", "main", "--fail-on", "none"], 0);
+
+    // The same after committing, and when main moves on without this branch.
+    commit(&f);
+    git(&f, &["switch", "-q", "main"]);
+    f.write("src/leaf.ts", "export const a = 1;\n");
+    commit(&f);
+    git(&f, &["switch", "-q", "feature"]);
+    let report = scan(&f, &["--since", "main"], 1);
+    assert_eq!(names(&report), ["b", "src/untracked name.ts"]);
+
+    // Every finding in a changed file counts, however old it is.
+    f.write(
+        "src/leaf.ts",
+        "// touched\nexport const a = 1;\nexport const old = 2;\n",
+    );
+    git(&f, &["add", "src/leaf.ts"]);
+    let report = scan(&f, &["--since", "main"], 1);
+    assert_eq!(names(&report), ["old", "b", "src/untracked name.ts"]);
+}
+
+#[test]
+fn since_works_from_a_nested_project_with_unchanged_settings() {
+    let f = repository();
+    f.write("app/package.json", r#"{"dependencies":{"old":"*"}}"#);
+    f.write("app/src/index.ts", "import {a} from './a'; console.log(a);");
+    f.write(
+        "app/src/a.ts",
+        "export const a = 1; export const quiet = 2;",
+    );
+    commit(&f);
+    // Settings apply to both sides, so a stricter rule is not a new finding.
+    f.write("app/deadwood.toml", "include_entry_exports = true\n");
+    let run = |code| {
+        let args = ["app", "--since", "HEAD", "--max-tokens", "0"];
+        let output = deadwood(f.path(), &args);
+        assert_eq!(output.status.code(), Some(code), "{}", stderr(&output));
+        json(&output)
+    };
+    assert!(findings(&run(0)).is_empty());
+    f.write("app/src/index.ts", "import './a';");
+    let report = run(1);
+    assert_eq!(names(&report), ["a"]);
+    assert_eq!(findings(&report)[0]["file"], "src/a.ts");
+}
+
+#[test]
+fn since_says_when_it_cannot_compare_the_ref() {
+    let f = repository();
+    f.write(
+        "src/index.ts",
+        "import {a} from './leaf';\nimport {b} from ;\n",
+    );
+    commit(&f);
+    f.write(
+        "src/index.ts",
+        "import {a} from './leaf';\nimport './other';\nconsole.log(a);\n",
+    );
+    let report = scan(&f, &["--since", "HEAD"], 0);
+    assert!(findings(&report).is_empty());
+    assert_eq!(report["diagnostics"][0]["kind"], "since_comparison");
+    assert_eq!(report["complete"], true);
+    // Incomplete analysis of the current code still decides the exit status.
+    f.write("src/index.ts", "import {");
+    assert_eq!(scan(&f, &["--since", "main"], 2)["complete"], false);
+}
+
+#[test]
+fn since_rejects_unusable_refs_and_directories() {
+    let f = repository();
+    for (git_ref, message) in [
+        ("--since=nope", "unknown git ref"),
+        ("--since=", "invalid git ref"),
+        ("--since=--output=pwned", "invalid git ref"),
+        ("--since=-h", "invalid git ref"),
+    ] {
+        fails(&f, &[git_ref], message);
+    }
+    assert!(!f.path().join("pwned").exists());
+    git(&f, &["switch", "-q", "--orphan", "unrelated"]);
+    git(&f, &["commit", "-q", "--allow-empty", "-m", "root"]);
+    git(&f, &["checkout", "main", "--", "."]);
+    fails(&f, &["--since", "main"], "no common commit");
+    fails(&mixed(), &["--since", "HEAD"], "needs a git repository");
+}
+
+#[test]
+fn since_combines_with_a_baseline_and_with_fix() {
+    let f = repository();
+    scan(&f, &["--write-baseline", "baseline.json"], 0);
+    commit(&f);
+    f.write(
+        "src/index.ts",
+        "import {a} from './leaf';\nimport './other';\nconsole.log(a);\n",
+    );
+    f.write(
+        "src/leaf.ts",
+        "\nexport const a = 1;\nexport const old = 2;\n",
+    );
+    let args = ["--since", "HEAD", "--baseline", "baseline.json"];
+    let report = scan(&f, &args, 1);
+    assert_eq!(
+        names(&report),
+        ["b"],
+        "`old` is in a changed file but recorded"
+    );
+    assert_eq!(report["baseline"]["suppressed"], 1);
+    assert_eq!(report["baseline"]["stale"], 0);
+
+    // Fixing `b` edits other.ts, which must not bring its older finding into view or fix it.
+    let args = ["--since", "HEAD", "--fix", "--allow-remove-files"];
+    let fixed = scan(&f, &args, 0);
+    assert!(findings(&fixed).is_empty(), "{fixed}");
+    let mut edited: Vec<_> = fixed["fixes"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|a| a["names"].clone())
+        .collect();
+    edited.sort_by_key(|n| n.to_string());
+    assert_eq!(
+        serde_json::json!(edited),
+        serde_json::json!([["b"], ["old"]])
+    );
+    let read = |name: &str| std::fs::read_to_string(f.path().join(name)).unwrap();
+    assert_eq!(
+        read("src/other.ts"),
+        "const b = 1;\nexport const older = 2;\n"
+    );
+    assert!(f.path().join("src/dead.ts").exists());
+}
+
+#[test]
+fn filters_keep_every_format_valid() {
+    let f = repository();
+    f.write(
+        "src/index.ts",
+        "import {a} from './leaf';\nimport './other';\nconsole.log(a);\n",
+    );
+    let run = |format: &str| {
+        let output = deadwood(f.path(), &[".", "--since", "main", "--format", format]);
+        assert_eq!(output.status.code(), Some(1));
+        String::from_utf8(output.stdout).unwrap()
+    };
+    let sarif: Value = serde_json::from_str(&run("sarif")).unwrap();
+    assert_eq!(sarif["runs"][0]["results"].as_array().unwrap().len(), 1);
+    assert_eq!(sarif["runs"][0]["properties"]["since"]["hidden"], 3);
+    for line in run("github-actions").lines().filter(|l| !l.is_empty()) {
+        assert!(line.starts_with("::error ") || line.starts_with("::notice "));
+    }
+    assert!(run("markdown").contains("3 findings hidden"));
+    assert!(run("text").contains("3 findings hidden"));
+}

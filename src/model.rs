@@ -348,6 +348,10 @@ pub struct Report {
     pub scope: Option<crate::scope::Scope>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub traces: Vec<Trace>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub baseline: Option<BaselineSummary>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub since: Option<SinceSummary>,
     pub v: u8,
     pub complete: bool,
     pub ok: bool,
@@ -389,6 +393,34 @@ pub struct Finding {
     pub fixable: bool,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub fix_requires: Vec<String>,
+}
+
+/// A finding recorded in a baseline file. Only the id is matched; the rest is for readers.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct BaselineEntry {
+    pub id: String,
+    pub kind: String,
+    pub file: String,
+    pub name: String,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct BaselineSummary {
+    pub suppressed: usize,
+    pub stale: usize,
+    /// May be cut short by the token budget, unlike `stale`.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub stale_entries: Vec<BaselineEntry>,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct SinceSummary {
+    #[serde(rename = "ref")]
+    pub git_ref: String,
+    pub merge_base: String,
+    pub changed_files: usize,
+    /// Findings left out because the changes did not cause them.
+    pub hidden: usize,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]

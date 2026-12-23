@@ -170,6 +170,7 @@ pub fn sarif(report: &Report) -> String {
     })).collect();
     json!({"$schema":"https://json.schemastore.org/sarif-2.1.0.json","version":"2.1.0","runs":[{
         "tool":{"driver":{"name":"deadwood","version":env!("CARGO_PKG_VERSION"),"rules":rules}},
+        "properties":{"baseline":report.baseline,"since":report.since},
         "results":results,"invocations":[{"executionSuccessful":report.complete,
             "toolExecutionNotifications":report.diagnostics.iter().map(|d|json!({"level":"warning","message":{"text":d.message}})).collect::<Vec<_>>()}]
     }]}).to_string()
@@ -208,6 +209,11 @@ pub fn github(report: &Report) -> String {
                 escape(&format!("{}: {}", f.name, f.message))
             )
         })
+        .chain(
+            report::filter_notes(report)
+                .iter()
+                .map(|note| format!("::notice title=deadwood::{}\n", escape(note))),
+        )
         .collect()
 }
 pub fn markdown(report: &Report) -> String {
@@ -222,6 +228,9 @@ pub fn markdown(report: &Report) -> String {
             escape(&f.name),
             f.severity
         ));
+    }
+    for note in report::filter_notes(report) {
+        output.push_str(&format!("\n{note}\n"));
     }
     output
 }

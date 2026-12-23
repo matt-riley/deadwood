@@ -264,6 +264,66 @@ Start a comment with `deadwood-ignore` (all issues) or
 its own line and the next line. String literals do not count as comments.
 Tag filters use adjacent documentation tags, e.g. `/** @internal */`.
 
+## Failing only on new findings
+
+### Baseline
+
+```console
+deadwood . --write-baseline deadwood-baseline.json
+deadwood . --baseline deadwood-baseline.json
+```
+
+`--write-baseline` records the current findings, one per line and sorted, and
+exits 0 unless the analysis is incomplete. It replaces an existing baseline but
+refuses to overwrite any other file. Commit the file, then pass it with
+`--baseline`: recorded findings are left out of the list, the summary and the
+exit status, and `baseline.suppressed` counts them.
+
+```json
+"baseline":{"suppressed":12,"stale":1,"stale_entries":[{"id":"568c649174bae5e2","kind":"unused_file","file":"src/dead.ts","name":"src/dead.ts"}]}
+```
+
+Stale entries no longer match a finding. They never fail a run; write the
+baseline again to drop them. They are not worked out while analysis is
+incomplete, or for issue types that are switched off. Use the same scan flags
+(such as `--production`) when writing and reading a baseline. Entries match by
+finding `id`, so renaming a file or symbol makes its finding new again.
+
+### Changed code
+
+```console
+deadwood . --since origin/main
+```
+
+`--since` analyses the whole project, then reports:
+
+- every finding in a file changed since the merge base of `HEAD` and the ref,
+  however old the finding is. Uncommitted and untracked files count as changed.
+- a finding in an unchanged file only if the merge base did not have it, for
+  example an export whose last use you removed.
+
+For the second group Deadwood checks the merge base out into a temporary
+directory and scans it with today's `deadwood.toml`, so expect about twice the
+scan time. Your working tree and index are not touched. Because both sides use
+the same settings, a settings change alone adds no findings in unchanged files.
+If the merge base cannot be analysed, only changed files are reported and a
+`since_comparison` diagnostic says why.
+
+```json
+"since":{"ref":"origin/main","merge_base":"2d3218ac…","changed_files":3,"hidden":40}
+```
+
+`hidden` counts the findings left out. The ref must exist locally and share
+history with `HEAD`; in GitHub Actions, check out with `fetch-depth: 0`.
+
+### Combining them
+
+Both filters can be used together and with `--workspace`; a finding must pass
+all of them to be shown. Exit codes follow the findings that are left, and
+incomplete analysis still exits 2. `--fix` only changes findings that are left,
+and the counts above show how many it passed over. Files edited by `--fix` do
+not count as changed in its rescan.
+
 ## Compiler-backed Go
 
 The default scan stays parser-only. `--semantic-go` opts into Go's compiler

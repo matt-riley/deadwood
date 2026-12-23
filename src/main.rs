@@ -1,10 +1,16 @@
 use clap::{Parser, ValueEnum};
 use deadwood_cli::{
+    baseline::{self, Baseline},
     discover,
     model::{Graph, Project, Report},
     output, report, resolve,
+    since::Since,
 };
-use std::{path::PathBuf, process::ExitCode, time::Instant};
+use std::{
+    path::{Path, PathBuf},
+    process::ExitCode,
+    time::Instant,
+};
 
 #[derive(Debug, Parser)]
 #[command(
@@ -27,6 +33,16 @@ struct Cli {
     all: bool,
     #[arg(long)]
     config: Option<PathBuf>,
+    /// Leave out findings recorded in this file, and fail only on the others
+    #[arg(long, value_name = "FILE")]
+    baseline: Option<PathBuf>,
+    /// Record the current findings in this file for --baseline
+    #[arg(long, value_name = "FILE", conflicts_with_all = ["baseline", "since", "workspace", "fix", "watch"])]
+    write_baseline: Option<PathBuf>,
+    /// Report only findings in files changed since the merge base with this git ref, and findings
+    /// elsewhere that the merge base did not have (this scans the merge base too)
+    #[arg(long, value_name = "GIT_REF")]
+    since: Option<String>,
     #[arg(long,value_enum,default_value_t=FailOn::Error)]
     fail_on: FailOn,
     #[arg(long)]
@@ -144,7 +160,9 @@ fn run(cli: &Cli) -> Result<u8, String> {
         let discovered = Instant::now();
         let mut graph = resolve::build(&project);
         let resolved = Instant::now();
-        let mut findings = scoped_report(cli, &project, &graph, !cli.fix || cli.dry_run)?;
+        let mut filters = Filters::new(cli, &project)?;
+        let mut findings =
+            scoped_report(cli, &project, &graph, &mut filters, !cli.fix || cli.dry_run)?;
         if cli.fix {
             let plan = deadwood_cli::fix::plan_with(
                 &project,
@@ -156,7 +174,7 @@ fn run(cli: &Cli) -> Result<u8, String> {
                 let backup = deadwood_cli::fix::apply(&plan, cli.verify_command.as_deref())?;
                 project = discover_project(cli)?;
                 graph = resolve::build(&project);
-                findings = scoped_report(cli, &project, &graph, true)?;
+                findings = scoped_report(cli, &project, &graph, &mut filters, true)?;
                 if let Some(backup) = backup {
                     findings
                         .diagnostics
@@ -200,10 +218,50 @@ fn run(cli: &Cli) -> Result<u8, String> {
         }
     }
 }
+/// Kept across the rescan after a fix, so that both passes select findings in the same way.
+struct Filters {
+    baseline: Option<Baseline>,
+    since: Option<Since>,
+}
+impl Filters {
+    fn new(cli: &Cli, project: &Project) -> Result<Self, String> {
+        Ok(Self {
+            baseline: cli.baseline.as_deref().map(baseline::load).transpose()?,
+            since: cli
+                .since
+                .as_ref()
+                .map(|git_ref| Since::new(git_ref, project))
+                .transpose()?,
+        })
+    }
+    fn apply(&mut self, cli: &Cli, project: &Project, report: &mut Report) -> Result<(), String> {
+        if let Some(path) = &cli.write_baseline {
+            self.baseline = Some(baseline::write(path, &report.findings)?);
+        }
+        let stale = self
+            .baseline
+            .as_ref()
+            .map(|b| b.stale(&project.config, report));
+        filter_workspaces(project, report, &cli.workspace)?;
+        if let Some(since) = &mut self.since {
+            since.filter(project, report, &cli.path, |path| {
+                let earlier = discover_at(cli, path, false)?;
+                let report = report::build(&earlier, &resolve::build(&earlier));
+                Ok((earlier, report))
+            })?;
+        }
+        if let (Some(baseline), Some(stale)) = (&self.baseline, stale) {
+            baseline.suppress(report, stale);
+        }
+        report::recount(report);
+        Ok(())
+    }
+}
 fn scoped_report(
     cli: &Cli,
     project: &Project,
     graph: &Graph,
+    filters: &mut Filters,
     presented: bool,
 ) -> Result<Report, String> {
     let mut findings = report::build(project, graph);
@@ -221,7 +279,7 @@ fn scoped_report(
             cli.trace_dependency.as_deref(),
         );
     }
-    filter_workspaces(project, &mut findings, &cli.workspace)?;
+    filters.apply(cli, project, &mut findings)?;
     if presented {
         deadwood_cli::fix::mark_fixable(project, &mut findings);
     }
@@ -282,11 +340,13 @@ fn filter_workspaces(
     };
     report.findings.retain(|f| matches(&f.file));
     report.traces.retain(|t| matches(&t.file));
-    report::recount(report);
     Ok(())
 }
 fn discover_project(cli: &Cli) -> Result<Project, String> {
-    discover::discover_with(&cli.path, cli.config.as_deref(), cli.include_tests, |c| {
+    discover_at(cli, &cli.path, !cli.dry_run)
+}
+fn discover_at(cli: &Cli, path: &Path, cache: bool) -> Result<Project, String> {
+    discover::discover_with(path, cli.config.as_deref(), cli.include_tests, |c| {
         c.include_tests |= cli.include_tests;
         if cli.exclude_tests {
             c.include_tests = false;
@@ -310,7 +370,7 @@ fn discover_project(cli: &Cli) -> Result<Project, String> {
         if cli.target.is_some() {
             c.target = cli.target.clone();
         }
-        if !cli.dry_run && (cli.cache || cli.cache_location.is_some()) {
+        if cache && (cli.cache || cli.cache_location.is_some()) {
             c.cache = Some(
                 cli.cache_location
                     .clone()

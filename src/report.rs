@@ -86,6 +86,8 @@ pub fn build(project: &Project, graph: &Graph) -> Report {
         skipped_fixes: Vec::new(),
         scope,
         traces: Vec::new(),
+        baseline: None,
+        since: None,
         v: 1,
         complete,
         ok: complete && !findings.iter().any(|f| f.severity == "error"),
@@ -517,7 +519,11 @@ pub fn render_json(mut report: Report, max_tokens: usize) -> String {
             return encoded;
         }
         let excess = encoded.len() - budget;
-        if !report.findings.is_empty() {
+        if let Some(baseline) = &mut report.baseline
+            && !baseline.stale_entries.is_empty()
+        {
+            trim(&mut baseline.stale_entries, excess);
+        } else if !report.findings.is_empty() {
             if !ranked {
                 rank(&mut report.findings);
                 ranked = true;
@@ -558,6 +564,30 @@ pub fn render_json(mut report: Report, max_tokens: usize) -> String {
                 .unwrap_or_else(|| "{}".into());
         }
     }
+}
+
+/// What a baseline or `--since` left out, for people.
+pub fn filter_notes(report: &Report) -> Vec<String> {
+    let mut notes = Vec::new();
+    if let Some(since) = &report.since {
+        notes.push(format!(
+            "{} findings hidden because they predate the changes since {}",
+            since.hidden, since.git_ref
+        ));
+    }
+    if let Some(baseline) = &report.baseline {
+        notes.push(format!(
+            "{} findings suppressed by the baseline",
+            baseline.suppressed
+        ));
+        for entry in &baseline.stale_entries {
+            notes.push(format!(
+                "stale baseline entry {} {} {} {}",
+                entry.id, entry.kind, entry.file, entry.name
+            ));
+        }
+    }
+    notes
 }
 
 pub fn render_text(report: &Report) -> String {
@@ -606,6 +636,7 @@ pub fn render_text(report: &Report) -> String {
             report.dropped.not_shown
         ));
     }
+    lines.extend(filter_notes(report));
     lines.join("\n") + if lines.is_empty() { "" } else { "\n" }
 }
 
@@ -1218,6 +1249,8 @@ mod tests {
             skipped_fixes: Vec::new(),
             scope: None,
             traces: Vec::new(),
+            baseline: None,
+            since: None,
             v: 1,
             complete: true,
             ok: true,
