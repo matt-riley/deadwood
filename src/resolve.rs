@@ -3,7 +3,7 @@ use crate::{
     model::{Graph, ImportKind, Language, PackageUse, Project, Unresolved},
 };
 use std::{
-    collections::{HashMap, HashSet},
+    collections::{BTreeMap, HashMap, HashSet},
     fs,
     path::{Path, PathBuf},
 };
@@ -16,10 +16,12 @@ pub fn build(project: &Project) -> Graph {
     let mut used_packages = HashSet::new();
     let mut used_modules = HashSet::new();
     let mut resolved = HashMap::new();
+    let mut rust_uses = HashMap::new();
     collect_edges(
         project,
         &mut edges,
         &mut resolved,
+        &mut rust_uses,
         &mut package_uses,
         &mut unresolved,
     );
@@ -77,7 +79,14 @@ pub fn build(project: &Project) -> Graph {
         .enumerate()
         .filter(|(i, f)| reachable[*i] && !f.language.is_typescript())
     {
-        native_usage(project, &edges, &reachable, index, &mut used_symbols);
+        native_usage(
+            project,
+            &edges,
+            &rust_uses,
+            &reachable,
+            index,
+            &mut used_symbols,
+        );
         for symbol in &file.symbols {
             let Some(owner) = &symbol.owner else {
                 continue;
@@ -423,21 +432,19 @@ fn runtime_cycles(project: &Project, edges: &[Vec<usize>], reachable: &[bool]) -
         .iter()
         .enumerate()
         .map(|(i, targets)| {
+            if !reachable[i] || targets.is_empty() || project.files[i].language == Language::Go {
+                return Vec::new();
+            }
+            let imported: HashSet<_> = project.files[i]
+                .imports
+                .iter()
+                .filter(|import| !import.type_only)
+                .flat_map(|import| resolve_import(project, i, &import.raw, import.kind))
+                .collect();
             targets
                 .iter()
                 .copied()
-                .filter(|target| {
-                    if !reachable[*target]
-                        || !reachable[i]
-                        || project.files[i].language == Language::Go
-                    {
-                        return false;
-                    }
-                    project.files[i].imports.iter().any(|import| {
-                        !import.type_only
-                            && resolve_import(project, i, &import.raw, import.kind).contains(target)
-                    })
-                })
+                .filter(|target| reachable[*target] && imported.contains(target))
                 .collect()
         })
         .collect();
@@ -476,10 +483,11 @@ fn runtime_cycles(project: &Project, edges: &[Vec<usize>], reachable: &[bool]) -
     result
 }
 
-fn collect_edges(
-    project: &Project,
+fn collect_edges<'a>(
+    project: &'a Project,
     edges: &mut [Vec<usize>],
     resolved: &mut HashMap<(usize, String), Vec<usize>>,
+    rust_uses: &mut HashMap<usize, Definitions<'a>>,
     package_uses: &mut Vec<PackageUse>,
     unresolved: &mut Vec<Unresolved>,
 ) {
@@ -490,11 +498,13 @@ fn collect_edges(
         }
         if file.language == Language::Rust {
             // These only add uses: a name that also matches a crate must not hide that crate.
-            for target in modules.definitions(source) {
+            let (definitions, files) = modules.definitions(source);
+            for target in files {
                 if target != source && !edges[source].contains(&target) {
                     edges[source].push(target);
                 }
             }
+            rust_uses.insert(source, definitions);
         }
         for import in &file.imports {
             let local_ts =
@@ -636,6 +646,7 @@ fn rust_associated_uses<'a>(
 fn native_usage(
     project: &Project,
     edges: &[Vec<usize>],
+    rust_uses: &HashMap<usize, Definitions<'_>>,
     reachable: &[bool],
     index: usize,
     used_symbols: &mut HashSet<(usize, String)>,
@@ -662,38 +673,38 @@ fn native_usage(
             {
                 return false;
             }
+            let mentioned = || {
+                consumer
+                    .symbol_references
+                    .iter()
+                    .filter(|r| *r == &symbol.name)
+                    .count()
+                    > consumer
+                        .symbols
+                        .iter()
+                        .filter(|s| s.name == symbol.name)
+                        .count()
+            };
             if file.language == Language::Go && consumer.path.parent() == file.path.parent() {
-                return consumer
-                    .symbol_references
-                    .iter()
-                    .filter(|r| *r == &symbol.name)
-                    .count()
-                    > consumer
-                        .symbols
-                        .iter()
-                        .filter(|s| s.name == symbol.name)
-                        .count();
+                return mentioned();
             }
-            if file.language == Language::Rust
-                && edges[source].contains(&index)
-                && project.owner(source).map(|m| &m.path) == project.owner(index).map(|m| &m.path)
-            {
-                return consumer
-                    .symbol_references
-                    .iter()
-                    .filter(|r| *r == &symbol.name)
-                    .count()
-                    > consumer
-                        .symbols
-                        .iter()
-                        .filter(|s| s.name == symbol.name)
-                        .count();
+            if !edges[source].contains(&index) {
+                return false;
             }
-            edges[source].contains(&index)
-                && consumer
-                    .member_references
-                    .iter()
-                    .any(|r| !r.namespace.is_empty() && r.member == symbol.name)
+            if file.language == Language::Rust {
+                if project.owner(source).map(|m| &m.path) == project.owner(index).map(|m| &m.path) {
+                    return mentioned();
+                }
+                // Another crate must name the item, or bring its module into scope.
+                return rust_uses.get(&source).is_some_and(|uses| {
+                    uses.contains(&(index, Some(symbol.name.as_str())))
+                        || uses.contains(&(index, None)) && mentioned()
+                });
+            }
+            consumer
+                .member_references
+                .iter()
+                .any(|r| !r.namespace.is_empty() && r.member == symbol.name)
         });
         if used_locally || used_elsewhere || symbol.name == "init" && file.language == Language::Go
         {
@@ -1129,9 +1140,37 @@ fn rust_root_item(project: &Project, source: usize, name: &str, dir: &Path) -> V
     found
 }
 
+/// Files with the item named in them, or `None` where a path names the module itself.
+type Definitions<'a> = HashSet<(usize, Option<&'a str>)>;
+
+/// The state of following one path, or several from the same file.
+struct Walk<'a> {
+    origin: usize,
+    seen: HashSet<(usize, Vec<&'a str>, bool)>,
+    /// Files whose globs are being resolved.
+    busy: Vec<usize>,
+}
+
+impl Walk<'_> {
+    fn new(origin: usize) -> Self {
+        Self {
+            origin,
+            seen: HashSet::new(),
+            busy: Vec::new(),
+        }
+    }
+}
+
 /// The module tree declared by `mod name;` items.
 struct RustModules<'a> {
     project: &'a Project,
+    /// Library roots by the name other crates use.
+    crates: HashMap<&'a str, usize>,
+    /// Library roots by Cargo package name.
+    packages: HashMap<&'a str, usize>,
+    /// Dependency names that stand for another package, for each file and across manifests.
+    renamed: Vec<Option<&'a BTreeMap<String, String>>>,
+    shared: HashMap<&'a str, &'a str>,
     children: HashMap<(usize, &'a str), Vec<usize>>,
     parents: HashMap<usize, Vec<usize>>,
 }
@@ -1152,37 +1191,94 @@ impl<'a> RustModules<'a> {
                 children.insert((index, import.raw.as_str()), targets);
             }
         }
+        let (mut crates, mut packages) = (HashMap::new(), HashMap::new());
+        for (file, manifest) in rust_libraries(project) {
+            crates.extend(manifest.crate_name.as_deref().map(|name| (name, file)));
+            packages.extend(manifest.package_name.as_deref().map(|name| (name, file)));
+        }
+        let renamed = (0..project.files.len())
+            .map(|file| project.owner(file).map(|m| &m.renamed))
+            .collect();
+        let shared = project
+            .manifests()
+            .flat_map(|m| &m.renamed)
+            .map(|(name, package)| (name.as_str(), package.as_str()))
+            .collect();
         Self {
             project,
+            crates,
+            packages,
+            renamed,
+            shared,
             children,
             parents,
         }
     }
 
-    /// Files defining what the paths in `source` name, following globs and re-exports.
-    fn definitions(&self, source: usize) -> HashSet<usize> {
-        let mut found = HashSet::new();
-        let mut seen = HashSet::new();
-        for import in &self.project.files[source].imports {
+    /// What the paths in `source` name, following globs and re-exports: everything its `use`
+    /// declarations bring into scope and items named elsewhere, then every file involved.
+    fn definitions(&self, source: usize) -> (Definitions<'a>, HashSet<usize>) {
+        let record = &self.project.files[source];
+        let (mut found, mut named) = (HashSet::new(), HashSet::new());
+        let (mut walk, mut walk_named) = (Walk::new(source), Walk::new(source));
+        for import in &record.imports {
             if import.kind == ImportKind::RustUse {
                 let path: Vec<_> = import.raw.split("::").collect();
-                self.follow(source, &path, source, &mut seen, &mut found);
+                if import.alias.is_some() {
+                    self.follow(source, &path, true, &mut walk, &mut found);
+                } else {
+                    self.follow(source, &path, true, &mut walk_named, &mut named);
+                }
             }
         }
-        found.into_iter().map(|(file, _)| file).collect()
+        let imported: HashSet<_> = record
+            .imports
+            .iter()
+            .filter(|i| i.kind == ImportKind::RustUse)
+            .filter_map(|i| i.alias.as_deref())
+            .collect();
+        // Paths below an imported name are recorded only as member references.
+        for reference in &record.member_references {
+            let namespace = reference.namespace.as_str();
+            let first = namespace.split("::").next().unwrap_or(namespace);
+            if first.starts_with(|c: char| c.is_ascii_lowercase()) && imported.contains(first) {
+                let path: Vec<_> = namespace
+                    .split("::")
+                    .chain([reference.member.as_str()])
+                    .collect();
+                self.follow(source, &path, true, &mut walk_named, &mut named);
+            }
+        }
+        let files = found.iter().chain(&named).map(|(file, _)| *file).collect();
+        // Mentioning a module in a longer path does not bring its items into scope.
+        found.extend(named.into_iter().filter(|(_, name)| name.is_some()));
+        (found, files)
+    }
+
+    /// The library that `name` refers to in the package holding `file`.
+    fn library(&self, file: usize, name: &str) -> Option<usize> {
+        if let Some(package) = self.renamed[file].and_then(|renamed| renamed.get(name)) {
+            return self.packages.get(package.as_str()).copied();
+        }
+        // `name.workspace = true` takes its package from the workspace root.
+        self.crates
+            .get(name)
+            .or_else(|| self.packages.get(self.shared.get(name)?))
+            .copied()
     }
 
     /// Collects what `path` names from `file`: a module's file, or an item and its file.
+    /// Only the first segment of a path as written (`leading`) can name another crate.
     fn follow(
         &self,
         file: usize,
         path: &[&'a str],
-        origin: usize,
-        seen: &mut HashSet<(usize, Vec<&'a str>)>,
-        found: &mut HashSet<(usize, Option<&'a str>)>,
+        leading: bool,
+        walk: &mut Walk<'a>,
+        found: &mut Definitions<'a>,
     ) {
         // Re-exports can refer to each other, growing the path each time round.
-        if path.len() > 16 || !seen.insert((file, path.to_vec())) {
+        if path.len() > 16 || !walk.seen.insert((file, path.to_vec(), leading)) {
             return;
         }
         let Some((name, rest)) = path.split_first() else {
@@ -1201,14 +1297,14 @@ impl<'a> RustModules<'a> {
         };
         if !modules.is_empty() || matches!(*name, "self" | "super" | "crate") {
             for module in modules {
-                self.follow(module, rest, origin, seen, found);
+                self.follow(module, rest, false, walk, found);
             }
             return;
         }
         let record = &self.project.files[file];
         let uses = record.imports.iter().filter(|i| {
             // Uses inside a body or inline module are only in scope for that file's own paths.
-            i.kind == ImportKind::RustUse && i.alias.is_some() && (!i.nested || file == origin)
+            i.kind == ImportKind::RustUse && i.alias.is_some() && (!i.nested || file == walk.origin)
         });
         let (globs, named): (Vec<_>, Vec<_>) = uses.partition(|i| i.raw.ends_with('*'));
         if *name == "*" {
@@ -1219,24 +1315,40 @@ impl<'a> RustModules<'a> {
                 found.insert((file, Some(*name)));
             }
             for import in named {
-                if import.alias.as_deref() == Some(*name) {
+                // `use name;` names a crate, so following it as an alias would lead back here.
+                if import.alias.as_deref() == Some(*name) && !(leading && import.raw == *name) {
                     matched = true;
                     let path: Vec<_> = import.raw.split("::").chain(rest.iter().copied()).collect();
-                    self.follow(file, &path, origin, seen, found);
+                    self.follow(file, &path, true, walk, found);
                 }
             }
             if matched {
                 return;
             }
+            if leading && let Some(library) = self.library(file, name) {
+                self.follow(library, rest, false, walk, found);
+            }
         }
+        // Resolving a glob's own path must not expand the globs beside it, or every unknown
+        // name would try all their combinations.
+        if walk.busy.contains(&file) {
+            return;
+        }
+        let mut modules = HashSet::new();
+        walk.busy.push(file);
+        let seen = std::mem::take(&mut walk.seen);
         for glob in globs {
             let prefix = glob.raw.trim_end_matches('*').trim_end_matches("::");
-            let path: Vec<_> = prefix
-                .split("::")
-                .filter(|part| !part.is_empty())
-                .chain(path.iter().copied())
-                .collect();
-            self.follow(file, &path, origin, seen, found);
+            let prefix: Vec<_> = prefix.split("::").filter(|part| !part.is_empty()).collect();
+            walk.seen.clear();
+            self.follow(file, &prefix, true, walk, &mut modules);
+        }
+        walk.seen = seen;
+        walk.busy.pop();
+        for (module, item) in modules {
+            if item.is_none() {
+                self.follow(module, path, false, walk, found);
+            }
         }
     }
 
@@ -1256,6 +1368,25 @@ impl<'a> RustModules<'a> {
     }
 }
 
+fn rust_libraries(
+    project: &Project,
+) -> impl Iterator<Item = (usize, &crate::model::PackageManifest)> {
+    project
+        .files
+        .iter()
+        .enumerate()
+        .filter_map(|(index, file)| {
+            let manifest = project.owner(index)?;
+            let library = manifest.library.as_ref()?;
+            let path = manifest
+                .path
+                .parent()
+                .unwrap_or(&project.root)
+                .join(library);
+            (file.language == Language::Rust && path == file.path).then_some((index, manifest))
+        })
+}
+
 /// What Rust library crates expose to other crates.
 pub(crate) struct RustApi<'a> {
     project: &'a Project,
@@ -1273,17 +1404,7 @@ impl<'a> RustApi<'a> {
             items: HashSet::new(),
             types: HashSet::new(),
         };
-        let mut stack: Vec<_> = (0..project.files.len())
-            .filter(|i| {
-                project.files[*i].language == Language::Rust
-                    && project.owner(*i).is_some_and(|m| {
-                        m.library.as_ref().is_some_and(|library| {
-                            m.path.parent().unwrap_or(&project.root).join(library)
-                                == project.files[*i].path
-                        })
-                    })
-            })
-            .collect();
+        let mut stack: Vec<_> = rust_libraries(project).map(|(file, _)| file).collect();
         if stack.is_empty() {
             return api;
         }
@@ -1309,7 +1430,7 @@ impl<'a> RustApi<'a> {
                 let raw = import.raw.trim_end_matches('*').trim_end_matches("::");
                 let path: Vec<_> = raw.split("::").collect();
                 let mut found = HashSet::new();
-                tree.follow(file, &path, file, &mut HashSet::new(), &mut found);
+                tree.follow(file, &path, true, &mut Walk::new(file), &mut found);
                 for (target, name) in found {
                     match name {
                         // Items are not tied to the inline module that holds them.

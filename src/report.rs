@@ -170,7 +170,16 @@ pub(crate) fn dependency_matches(
     match manifest.kind {
         ManifestKind::Npm => resolve::package_name(raw) == name,
         ManifestKind::Cargo => {
-            raw.split("::").next().unwrap_or(raw).replace('-', "_") == name.replace('-', "_")
+            let first = raw.split("::").next().unwrap_or(raw).replace('-', "_");
+            let name = name.replace('-', "_");
+            // A library can have its own name, which applies unless the dependency is renamed.
+            first == name
+                || !manifest.renamed.contains_key(&name)
+                    && project.manifests().any(|m| {
+                        m.kind == ManifestKind::Cargo
+                            && m.package_name.as_ref() == Some(&name)
+                            && m.crate_name.as_ref() == Some(&first)
+                    })
         }
         ManifestKind::Go => raw == name || raw.starts_with(&format!("{name}/")),
         ManifestKind::Lua => resolve::lua_provider(project, source, raw).as_deref() == Some(name),
@@ -915,7 +924,7 @@ fn unlisted_findings(project: &Project, graph: &Graph, findings: &mut Vec<Findin
             continue;
         };
         if owner.kind == ManifestKind::Cargo
-            && owner.package_name.as_deref() == usage.raw.split("::").next()
+            && owner.crate_name.as_deref() == usage.raw.split("::").next()
         {
             continue;
         }

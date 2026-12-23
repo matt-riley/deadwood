@@ -171,6 +171,10 @@ pub struct CatalogReference {
 #[derive(Clone, Debug, Default)]
 pub struct PackageManifest {
     pub library: Option<String>,
+    /// The name Rust code uses for this package's library.
+    pub crate_name: Option<String>,
+    /// Cargo dependencies declared under another name, by the name Rust code uses.
+    pub renamed: BTreeMap<String, String>,
     pub source: String,
     pub private: bool,
     pub aliases: BTreeMap<String, Vec<String>>,
