@@ -1,5 +1,17 @@
 # Changelog
 
+## [0.1.6](https://github.com/matt-riley/deadwood/compare/v0.1.5...v0.1.6) (2026-12-23)
+
+
+### Bug Fixes
+
+* **rust:** follow paths into other workspace crates ([#17](https://github.com/matt-riley/deadwood/issues/17)) ([dfb80a6](https://github.com/matt-riley/deadwood/commit/dfb80a66aa6b202a0138821cc28147662eb75260))
+
+
+### Performance Improvements
+
+* cut scan time and stop reading large assets into memory ([#19](https://github.com/matt-riley/deadwood/issues/19)) ([7748449](https://github.com/matt-riley/deadwood/commit/77484490808abaaa8ae32bd48e008bb036f454f3))
+
 ## [0.1.5](https://github.com/matt-riley/deadwood/compare/v0.1.4...v0.1.5) (2026-12-23)
 
 
