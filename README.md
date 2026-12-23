@@ -192,6 +192,12 @@ heuristic fallback, and block fixes.
 
 The adapter honors modules/local replacements, root `go.work`, build tags,
 OS/architecture, `CGO_ENABLED`, production/test profiles and embedded files.
+Without a root `go.work`, every module that owns a scanned Go file is loaded on
+its own terms (its `replace` lines, or a `go.work` between it and the root) and the
+results are merged, so a symbol used from another module counts as used. Nothing
+is written to the repository. If a module fails to load, the diagnostic names it
+and the whole Go analysis is incomplete; `ignore_workspaces` leaves a module out.
+Modules under `testdata`, `_*` and `.*` directories are skipped.
 Compiler identities distinguish shadowing and same-named methods. Roots cover
 initialization, main/test harnesses, configured entries and public library APIs.
 `include_entry_exports = true` checks those APIs rather than assuming external

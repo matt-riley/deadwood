@@ -37,8 +37,11 @@ pub fn discover_with(
     config.production |= config.strict;
     validate_config(&config)?;
     let (stamp, mut unreadable) = crate::cache::snapshot_inputs(&root, config.cache.as_deref());
-    let (manifest, additional_manifests) = load_manifests(&root, &config)?;
+    let (manifest, mut additional_manifests) = load_manifests(&root, &config)?;
     let candidates = collect_candidates(&scan_root, &root, &config)?;
+    if config.semantic_go {
+        add_go_modules(&root, &config, &candidates, &mut additional_manifests);
+    }
     let results: Vec<_> = candidates
         .par_iter()
         .map(|path| {
@@ -634,6 +637,49 @@ fn load_manifests(
         .position(|m| m.kind == ManifestKind::Npm && m.path.parent() == Some(root))
         .map(|i| manifests.remove(i));
     Ok((primary, manifests))
+}
+/// Adds the modules that own scanned Go files, unless a root `go.work` already lists them.
+fn add_go_modules(
+    root: &Path,
+    config: &Config,
+    candidates: &[PathBuf],
+    manifests: &mut Vec<PackageManifest>,
+) {
+    if root.join("go.work").exists() {
+        return;
+    }
+    let mut seen: HashSet<_> = manifests
+        .iter()
+        .filter(|m| m.kind == ManifestKind::Go)
+        .filter_map(|m| m.path.parent().map(Path::to_path_buf))
+        .collect();
+    for file in candidates {
+        if crate::lang::from_path(file) != Some(Language::Go)
+            || !selected(&relative_display(root, file), &config.project)
+        {
+            continue;
+        }
+        let Some(dir) = file
+            .ancestors()
+            .skip(1)
+            .take_while(|dir| dir.starts_with(root))
+            .find(|dir| dir.join("go.mod").is_file())
+        else {
+            continue;
+        };
+        let name = relative_display(root, dir);
+        // Go's own `./...` patterns skip these directories too.
+        let skipped = name
+            .split('/')
+            .any(|part| part == "testdata" || part.starts_with(['_', '.']))
+            || config
+                .ignore_workspaces
+                .iter()
+                .any(|p| matches_pattern(&name, p));
+        if seen.insert(dir.to_path_buf()) && !skipped {
+            manifests.extend(load_go_manifest(dir));
+        }
+    }
 }
 fn workspace_patterns(root: &Path) -> Result<Vec<String>, String> {
     let mut patterns = Vec::new();
