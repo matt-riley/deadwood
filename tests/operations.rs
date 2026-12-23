@@ -271,3 +271,32 @@ fn reporter_preprocessors_do_not_change_analysis_exit_status() {
     assert_eq!(o.status.code(), Some(1));
     assert_eq!(json(&o)["summary"]["unused_files"], 1);
 }
+
+#[test]
+fn large_assets_are_tracked_without_reading_them_as_source() {
+    use deadwood_cli::cache;
+    use std::{fs, time::Duration};
+
+    let f = Fixture::new(&[("package.json", "{}"), ("src/index.ts", "console.log(1)")]);
+    let set = |name: &str, byte: u8, len: usize, age: u64| {
+        let path = f.path().join(name);
+        fs::write(&path, vec![byte; len]).unwrap();
+        let time = std::time::UNIX_EPOCH + Duration::from_secs(1_000_000 + age);
+        fs::File::options()
+            .write(true)
+            .open(path)
+            .unwrap()
+            .set_modified(time)
+            .unwrap();
+        cache::snapshot(f.path())
+    };
+    let large = 2 * 1024 * 1024;
+    let first = set("clip.mov", b'a', large, 0);
+    assert_eq!(cache::snapshot(f.path()), first);
+    assert_ne!(set("clip.mov", b'a', large, 1), first, "a later write");
+    assert_ne!(set("clip.mov", b'a', large + 1, 0), first, "another size");
+    // Contents count wherever they can affect the analysis, whatever the timestamp says.
+    for (name, len) in [("src/big.ts", large), ("notes.txt", 10)] {
+        assert_ne!(set(name, b'a', len, 0), set(name, b'b', len, 0), "{name}");
+    }
+}

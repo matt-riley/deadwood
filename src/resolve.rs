@@ -1,5 +1,5 @@
 use crate::{
-    discover,
+    discover::{self, Pattern},
     model::{Graph, ImportKind, Language, PackageUse, Project, Unresolved},
 };
 use std::{
@@ -276,16 +276,12 @@ pub fn resolve_import(project: &Project, source: usize, raw: &str, kind: ImportK
                 other => pattern.push(other.as_os_str()),
             }
         }
+        let pattern = Pattern::new(&pattern.to_string_lossy());
         return project
             .files
             .iter()
             .enumerate()
-            .filter(|(_, target)| {
-                discover::matches_pattern(
-                    &target.path.to_string_lossy(),
-                    &pattern.to_string_lossy(),
-                )
-            })
+            .filter(|(_, target)| pattern.matches(&target.path.to_string_lossy()))
             .map(|(i, _)| i)
             .collect();
     }
@@ -319,10 +315,7 @@ pub fn resolve_import(project: &Project, source: usize, raw: &str, kind: ImportK
 fn scanned(project: &Project, candidates: Vec<PathBuf>) -> Vec<usize> {
     candidates
         .into_iter()
-        .filter_map(|p| {
-            let canonical = fs::canonicalize(&p).unwrap_or(p);
-            project.files.iter().position(|f| f.path == canonical)
-        })
+        .filter_map(|p| project.file_at(&p))
         .collect::<HashSet<_>>()
         .into_iter()
         .collect()
@@ -895,11 +888,12 @@ fn typescript_candidates(project: &Project, source: usize, raw: &str, dir: &Path
             if raw == name {
                 let base = manifest.path.parent().unwrap_or(&project.root);
                 for entry in &manifest.entries {
+                    let entry = Pattern::new(entry);
                     for (i, target) in project.files.iter().enumerate() {
                         if target
                             .path
                             .strip_prefix(base)
-                            .is_ok_and(|p| discover::matches_pattern(&p.to_string_lossy(), entry))
+                            .is_ok_and(|p| entry.matches(&p.to_string_lossy()))
                         {
                             candidates.push(project.files[i].path.clone());
                         }
@@ -1641,14 +1635,15 @@ fn npm_subpath(
                 &manifest.source_dir,
                 manifest.output_dir.as_deref(),
             );
+            let pattern = Pattern::new(&pattern);
             candidates.extend(
                 project
                     .files
                     .iter()
                     .filter(|f| {
-                        f.path.strip_prefix(dir).is_ok_and(|p| {
-                            discover::matches_pattern(&p.to_string_lossy(), &pattern)
-                        })
+                        f.path
+                            .strip_prefix(dir)
+                            .is_ok_and(|p| pattern.matches(&p.to_string_lossy()))
                     })
                     .map(|f| f.path.clone()),
             );

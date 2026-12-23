@@ -818,7 +818,10 @@ fn dependency_findings(project: &Project, graph: &Graph, findings: &mut Vec<Find
             continue;
         }
 
-        let owner_matches = |source| manifest_owns(project, manifest, source);
+        let owned: Vec<_> = (0..project.files.len())
+            .map(|source| manifest_owns(project, manifest, source))
+            .collect();
+        let owner_matches = |source: usize| owned[source];
         for dependency in &manifest.dependencies {
             if !matches!(dependency.kind, "runtime" | "development" | "build")
                 || project.config.production && dependency.kind == "development"

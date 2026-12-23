@@ -3,7 +3,7 @@ use crate::model::{
     EnumMember, ExportAlias, ExportSymbol, FileRecord, Import, ImportKind, Language,
     MemberReference, NamespaceMember, SymbolBinding, SymbolDefinition, SymbolImport, SymbolKind,
 };
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use tree_sitter::{Node, Parser};
 
@@ -57,6 +57,7 @@ pub fn parse_with(
         &mut package,
         &mut has_main,
         &mut suppressions,
+        &mut Scopes::new(),
     );
 
     let mut class_members = Vec::new();
@@ -157,6 +158,7 @@ fn walk(
     package: &mut Option<String>,
     has_main: &mut bool,
     suppressions: &mut Vec<(u32, Option<String>)>,
+    scopes: &mut Scopes,
 ) {
     if matches!(node.kind(), "comment" | "line_comment" | "block_comment") {
         let comment = node.child_by_field_name("content").unwrap_or(node);
@@ -205,6 +207,7 @@ fn walk(
             member_references,
             package,
             has_main,
+            scopes,
         ),
         Language::Rust => visit_rust(
             node,
@@ -214,6 +217,7 @@ fn walk(
             symbol_references,
             member_references,
             has_main,
+            scopes,
         ),
         Language::Lua => visit_lua(node, source, symbols, symbol_references, member_references),
     }
@@ -236,6 +240,7 @@ fn walk(
             package,
             has_main,
             suppressions,
+            scopes,
         );
     }
 }
@@ -722,11 +727,12 @@ fn visit_go(
     member_references: &mut Vec<MemberReference>,
     package: &mut Option<String>,
     has_main: &mut bool,
+    scopes: &mut Scopes,
 ) {
     // A value binding cannot shadow a name in type position. `pkg.Type` belongs to `pkg`.
     let parent = node.parent().map_or("", |p| p.kind());
     if matches!(node.kind(), "identifier" | "field_identifier")
-        && !shadowed(node, source, Language::Go)
+        && !shadowed(node, source, Language::Go, scopes)
         || node.kind() == "type_identifier" && parent != "qualified_type"
     {
         symbol_references.push(text(node, source));
@@ -901,6 +907,7 @@ fn inside(node: Node<'_>, kind: &str) -> bool {
     false
 }
 
+#[allow(clippy::too_many_arguments)]
 fn visit_rust(
     node: Node<'_>,
     source: &[u8],
@@ -909,6 +916,7 @@ fn visit_rust(
     symbol_references: &mut Vec<String>,
     member_references: &mut Vec<MemberReference>,
     has_main: &mut bool,
+    scopes: &mut Scopes,
 ) {
     if matches!(
         node.kind(),
@@ -916,7 +924,7 @@ fn visit_rust(
     ) && (node
         .parent()
         .is_some_and(|p| p.kind() == "scoped_identifier")
-        || !shadowed(node, source, Language::Rust))
+        || !shadowed(node, source, Language::Rust, scopes))
     {
         // A path such as `socket::request` never names a local variable.
         symbol_references.push(text(node, source));
@@ -1083,7 +1091,7 @@ fn visit_rust(
         symbol_references.extend(
             format_captures(&text(node, source))
                 .into_iter()
-                .filter(|name| !name_shadowed(node, name, source, Language::Rust)),
+                .filter(|name| !name_shadowed(node, name, source, Language::Rust, scopes)),
         );
     }
 
@@ -1693,79 +1701,99 @@ fn resources(
         resources(child, source, language, imports, dynamic);
     }
 }
-fn shadowed(node: Node<'_>, source: &[u8], language: Language) -> bool {
-    name_shadowed(node, &text(node, source), source, language)
+/// Local bindings by name for each scope, collected the first time a scope is looked at.
+type Scopes = HashMap<usize, HashMap<String, Vec<Binding>>>;
+
+struct Binding {
+    pattern: std::ops::Range<usize>,
+    /// Where the name starts to apply. Parameters apply throughout.
+    from: usize,
+}
+
+fn shadowed(node: Node<'_>, source: &[u8], language: Language, scopes: &mut Scopes) -> bool {
+    name_shadowed(node, &text(node, source), source, language, scopes)
+}
+
+fn is_scope(node: Node<'_>) -> bool {
+    matches!(
+        node.kind(),
+        "block"
+            | "function_declaration"
+            | "function_item"
+            | "function_literal"
+            | "closure_expression"
+    )
 }
 
 /// Whether a local binding hides `name` at `node`.
-fn name_shadowed(node: Node<'_>, name: &str, source: &[u8], language: Language) -> bool {
-    fn declared(
-        node: Node<'_>,
-        position: usize,
-        source: &[u8],
-        language: Language,
-        name: &str,
-    ) -> bool {
-        if matches!(
-            node.kind(),
-            "block"
-                | "function_declaration"
-                | "function_item"
-                | "function_literal"
-                | "closure_expression"
-        ) {
-            return false;
-        }
-        let fields: &[&str] = match node.kind() {
-            "short_var_declaration" => &["left"],
-            "var_spec" | "const_spec" if language == Language::Go => &["name"],
-            "parameter_declaration" | "variadic_parameter_declaration" => &["name"],
-            "parameter" | "let_declaration" => &["pattern"],
-            _ => &[],
-        };
-        let mut c = node.walk();
-        for field in fields {
-            for pattern in node.children_by_field_name(field, &mut c) {
-                let identifiers: Vec<_> = descendants(pattern, "identifier");
-                if identifiers.iter().any(|id| text(*id, source) == name)
-                    && (node.end_byte() <= position
-                        || pattern.byte_range().contains(&position)
-                        || matches!(
-                            node.kind(),
-                            "parameter"
-                                | "parameter_declaration"
-                                | "variadic_parameter_declaration"
-                        ))
-                {
-                    return true;
-                }
-            }
-        }
-        let mut c = node.walk();
-        node.named_children(&mut c)
-            .any(|child| declared(child, position, source, language, name))
-    }
+fn name_shadowed(
+    node: Node<'_>,
+    name: &str,
+    source: &[u8],
+    language: Language,
+    scopes: &mut Scopes,
+) -> bool {
+    let position = node.start_byte();
     let mut ancestor = node.parent();
     while let Some(scope) = ancestor {
-        if matches!(
-            scope.kind(),
-            "block"
-                | "function_declaration"
-                | "function_item"
-                | "function_literal"
-                | "closure_expression"
-        ) {
-            let mut c = scope.walk();
-            if scope
-                .named_children(&mut c)
-                .any(|child| declared(child, node.start_byte(), source, language, name))
-            {
+        if is_scope(scope) {
+            let bindings = scopes.entry(scope.id()).or_insert_with(|| {
+                let mut bindings = HashMap::new();
+                let mut c = scope.walk();
+                for child in scope.named_children(&mut c) {
+                    collect_bindings(child, source, language, &mut bindings);
+                }
+                bindings
+            });
+            if bindings.get(name).is_some_and(|found| {
+                found
+                    .iter()
+                    .any(|b| b.from <= position || b.pattern.contains(&position))
+            }) {
                 return true;
             }
         }
         ancestor = scope.parent();
     }
     false
+}
+
+/// Adds the names bound under `node`, leaving nested scopes to be looked at on their own.
+fn collect_bindings(
+    node: Node<'_>,
+    source: &[u8],
+    language: Language,
+    bindings: &mut HashMap<String, Vec<Binding>>,
+) {
+    if is_scope(node) {
+        return;
+    }
+    let fields: &[&str] = match node.kind() {
+        "short_var_declaration" => &["left"],
+        "var_spec" | "const_spec" if language == Language::Go => &["name"],
+        "parameter_declaration" | "variadic_parameter_declaration" => &["name"],
+        "parameter" | "let_declaration" => &["pattern"],
+        _ => &[],
+    };
+    let parameter = matches!(
+        node.kind(),
+        "parameter" | "parameter_declaration" | "variadic_parameter_declaration"
+    );
+    let mut c = node.walk();
+    for field in fields {
+        for pattern in node.children_by_field_name(field, &mut c) {
+            for id in descendants(pattern, "identifier") {
+                bindings.entry(text(id, source)).or_default().push(Binding {
+                    pattern: pattern.byte_range(),
+                    from: if parameter { 0 } else { node.end_byte() },
+                });
+            }
+        }
+    }
+    let mut c = node.walk();
+    for child in node.named_children(&mut c) {
+        collect_bindings(child, source, language, bindings);
+    }
 }
 
 fn has_token(node: Node<'_>, kind: &str) -> bool {

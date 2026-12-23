@@ -1,6 +1,7 @@
 use serde::{Deserialize, Serialize};
-use std::collections::BTreeMap;
-use std::path::PathBuf;
+use std::collections::{BTreeMap, HashMap};
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex, OnceLock};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub enum Language {
@@ -269,6 +270,17 @@ pub struct Project {
     pub additional_manifests: Vec<PackageManifest>,
     pub config: Config,
     pub diagnostics: Vec<Diagnostic>,
+    pub(crate) lookup: OnceLock<Arc<Lookup>>,
+}
+
+/// Answers about `Project::files`, worked out on first use once discovery has settled them.
+#[derive(Debug)]
+pub(crate) struct Lookup {
+    paths: HashMap<PathBuf, usize>,
+    /// Other spellings of paths, which imports ask about repeatedly.
+    aliases: Mutex<HashMap<PathBuf, Option<usize>>>,
+    /// The position in `Project::manifests` of the package that owns each file.
+    owners: Vec<Option<usize>>,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -385,19 +397,58 @@ impl Project {
     }
 
     pub fn owner(&self, file: usize) -> Option<&PackageManifest> {
-        self.owner_for(&self.files[file])
+        self.manifests().nth(self.lookup().owners[file]?)
+    }
+
+    /// The scanned file that `path` leads to, following symlinks and `..`.
+    pub(crate) fn file_at(&self, path: &Path) -> Option<usize> {
+        let lookup = self.lookup();
+        // Scanned paths are canonical, so an exact match needs no look at the disk.
+        if let Some(index) = lookup.paths.get(path) {
+            return Some(*index);
+        }
+        let mut aliases = lookup.aliases.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(index) = aliases.get(path) {
+            return *index;
+        }
+        let index = std::fs::canonicalize(path)
+            .ok()
+            .and_then(|canonical| lookup.paths.get(&canonical).copied());
+        aliases.insert(path.to_path_buf(), index);
+        index
+    }
+
+    fn lookup(&self) -> &Lookup {
+        self.lookup.get_or_init(|| {
+            Arc::new(Lookup {
+                aliases: Mutex::default(),
+                paths: self
+                    .files
+                    .iter()
+                    .enumerate()
+                    .map(|(index, file)| (file.path.clone(), index))
+                    .collect(),
+                owners: self.files.iter().map(|f| self.owner_index(f)).collect(),
+            })
+        })
     }
 
     pub(crate) fn owner_for(&self, record: &FileRecord) -> Option<&PackageManifest> {
+        self.manifests().nth(self.owner_index(record)?)
+    }
+
+    fn owner_index(&self, record: &FileRecord) -> Option<usize> {
         self.manifests()
-            .filter(|m| {
+            .enumerate()
+            .filter(|(_, m)| {
                 m.matches(record.language)
                     && record.path.starts_with(&self.root)
                     && m.path
                         .parent()
                         .is_some_and(|dir| record.path.starts_with(dir))
             })
-            .max_by_key(|m| m.path.components().count())
+            .max_by_key(|(_, m)| m.path.components().count())
+            .map(|(index, _)| index)
     }
 
     pub fn workspace(&self, file: usize) -> Option<&WorkspaceConfig> {
