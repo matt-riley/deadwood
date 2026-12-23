@@ -324,6 +324,7 @@ fn tool_entry(project: &Project, index: usize, path: &str) -> bool {
     }
     // Content is found by collection or route, and ambient declarations by tsconfig.
     if crate::component::is_content(Path::new(path), &project.config)
+        || crate::component::is_foreign(project, &project.files[index].path)
         || path.ends_with(".d.ts") && ambient_declarations(&project.files[index].source)
     {
         return true;

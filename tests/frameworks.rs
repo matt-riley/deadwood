@@ -628,3 +628,29 @@ fn system_commands_are_not_unlisted_binaries() {
         r.findings
     );
 }
+
+#[test]
+fn components_in_packages_outside_the_workspace_are_not_judged() {
+    let files = |root: &'static str| {
+        Fixture::new(&[
+            ("package.json", root),
+            ("src/index.ts", "console.log(1);"),
+            (
+                "site/package.json",
+                r#"{"name":"site","dependencies":{"astro":"*","font":"*"}}"#,
+            ),
+            (
+                "site/src/pages/index.astro",
+                "---\nimport 'font';\nimport { a } from '../a';\n---\n{a}",
+            ),
+            ("site/src/a.ts", "export const a = 1;"),
+            ("site/src/Idle.astro", "<p>idle</p>"),
+        ])
+    };
+    let outside = files(r#"{"name":"root"}"#).report();
+    assert!(outside.findings.is_empty(), "{:?}", outside.findings);
+    // Inside the workspace the framework is known, so unused components can be found.
+    let inside = files(r#"{"name":"root","workspaces":["site"]}"#).report();
+    let found: Vec<_> = inside.findings.iter().map(|f| f.name.as_str()).collect();
+    assert_eq!(found, ["site/src/Idle.astro"], "{:?}", inside.findings);
+}

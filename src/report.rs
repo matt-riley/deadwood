@@ -1346,7 +1346,11 @@ fn unlisted_findings(project: &Project, graph: &Graph, findings: &mut Vec<Findin
     let mut unlisted = HashSet::new();
     for usage in &graph.package_uses {
         let file = &project.files[usage.file];
-        if usage.resolved || usage.inferred || is_system_import(file.language, &usage.raw) {
+        if usage.resolved
+            || usage.inferred
+            || is_system_import(file.language, &usage.raw)
+            || crate::component::is_foreign(project, &file.path)
+        {
             continue;
         }
         let Some(owner) = project.owner(usage.file) else {

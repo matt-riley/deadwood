@@ -2,7 +2,8 @@
 //!
 //! Everything else is blanked out in place, so positions in the script are positions in the file.
 use crate::model::{
-    Config, FileRecord, Import, ImportKind, Language, MemberReference, SymbolBinding, SymbolImport,
+    Config, FileRecord, Import, ImportKind, Language, MemberReference, Project, SymbolBinding,
+    SymbolImport,
 };
 use std::{collections::HashSet, ops::Range, path::Path};
 
@@ -36,6 +37,21 @@ fn format(path: &Path) -> Option<Format> {
         "mdx" => Some(Format::Mdx),
         _ => None,
     }
+}
+
+/// Whether a component belongs to a nested package that is not part of the project. Its framework
+/// and dependencies are then unknown, so nothing can be said about whether it is used.
+pub(crate) fn is_foreign(project: &Project, path: &Path) -> bool {
+    matches!(
+        format(path),
+        Some(Format::Astro | Format::Vue | Format::Svelte)
+    ) && path
+        .ancestors()
+        .skip(1)
+        .take_while(|dir| dir.starts_with(&project.root))
+        .map(|dir| dir.join("package.json"))
+        .find(|manifest| manifest.is_file())
+        .is_some_and(|manifest| !project.manifests().any(|m| m.path == manifest))
 }
 
 /// Pages written in Markdown are only code to the frameworks that render them.

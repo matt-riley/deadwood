@@ -404,6 +404,7 @@ fn fixable_agrees_with_what_a_partial_fix_changes() {
         ("packages/a/src/index.ts", "import './gone';"),
         ("packages/b/package.json", r#"{"name":"@x/b"}"#),
         ("packages/b/src/leaf.ts", "export const used=1;"),
+        ("packages/caller/package.json", r#"{"name":"@x/caller"}"#),
         ("packages/b/src/dead.ts", "console.log(1);"),
     ]);
     assert_refused(&f, &[]);
