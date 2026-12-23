@@ -1143,6 +1143,24 @@ fn rust_root_item(project: &Project, source: usize, name: &str, dir: &Path) -> V
 /// Files with the item named in them, or `None` where a path names the module itself.
 type Definitions<'a> = HashSet<(usize, Option<&'a str>)>;
 
+/// The state of following one path, or several from the same file.
+struct Walk<'a> {
+    origin: usize,
+    seen: HashSet<(usize, Vec<&'a str>, bool)>,
+    /// Files whose globs are being resolved.
+    busy: Vec<usize>,
+}
+
+impl Walk<'_> {
+    fn new(origin: usize) -> Self {
+        Self {
+            origin,
+            seen: HashSet::new(),
+            busy: Vec::new(),
+        }
+    }
+}
+
 /// The module tree declared by `mod name;` items.
 struct RustModules<'a> {
     project: &'a Project,
@@ -1202,28 +1220,14 @@ impl<'a> RustModules<'a> {
     fn definitions(&self, source: usize) -> (Definitions<'a>, HashSet<usize>) {
         let record = &self.project.files[source];
         let (mut found, mut named) = (HashSet::new(), HashSet::new());
-        let (mut seen, mut seen_named) = (HashSet::new(), HashSet::new());
+        let (mut walk, mut walk_named) = (Walk::new(source), Walk::new(source));
         for import in &record.imports {
             if import.kind == ImportKind::RustUse {
                 let path: Vec<_> = import.raw.split("::").collect();
                 if import.alias.is_some() {
-                    self.follow(
-                        source,
-                        &path,
-                        source,
-                        &mut seen,
-                        &mut Vec::new(),
-                        &mut found,
-                    );
+                    self.follow(source, &path, true, &mut walk, &mut found);
                 } else {
-                    self.follow(
-                        source,
-                        &path,
-                        source,
-                        &mut seen_named,
-                        &mut Vec::new(),
-                        &mut named,
-                    );
+                    self.follow(source, &path, true, &mut walk_named, &mut named);
                 }
             }
         }
@@ -1242,14 +1246,7 @@ impl<'a> RustModules<'a> {
                     .split("::")
                     .chain([reference.member.as_str()])
                     .collect();
-                self.follow(
-                    source,
-                    &path,
-                    source,
-                    &mut seen_named,
-                    &mut Vec::new(),
-                    &mut named,
-                );
+                self.follow(source, &path, true, &mut walk_named, &mut named);
             }
         }
         let files = found.iter().chain(&named).map(|(file, _)| *file).collect();
@@ -1271,17 +1268,17 @@ impl<'a> RustModules<'a> {
     }
 
     /// Collects what `path` names from `file`: a module's file, or an item and its file.
+    /// Only the first segment of a path as written (`leading`) can name another crate.
     fn follow(
         &self,
         file: usize,
         path: &[&'a str],
-        origin: usize,
-        seen: &mut HashSet<(usize, Vec<&'a str>)>,
-        busy: &mut Vec<usize>,
+        leading: bool,
+        walk: &mut Walk<'a>,
         found: &mut Definitions<'a>,
     ) {
         // Re-exports can refer to each other, growing the path each time round.
-        if path.len() > 16 || !seen.insert((file, path.to_vec())) {
+        if path.len() > 16 || !walk.seen.insert((file, path.to_vec(), leading)) {
             return;
         }
         let Some((name, rest)) = path.split_first() else {
@@ -1300,14 +1297,14 @@ impl<'a> RustModules<'a> {
         };
         if !modules.is_empty() || matches!(*name, "self" | "super" | "crate") {
             for module in modules {
-                self.follow(module, rest, origin, seen, busy, found);
+                self.follow(module, rest, false, walk, found);
             }
             return;
         }
         let record = &self.project.files[file];
         let uses = record.imports.iter().filter(|i| {
             // Uses inside a body or inline module are only in scope for that file's own paths.
-            i.kind == ImportKind::RustUse && i.alias.is_some() && (!i.nested || file == origin)
+            i.kind == ImportKind::RustUse && i.alias.is_some() && (!i.nested || file == walk.origin)
         });
         let (globs, named): (Vec<_>, Vec<_>) = uses.partition(|i| i.raw.ends_with('*'));
         if *name == "*" {
@@ -1318,42 +1315,39 @@ impl<'a> RustModules<'a> {
                 found.insert((file, Some(*name)));
             }
             for import in named {
-                if import.alias.as_deref() == Some(*name) {
+                // `use name;` names a crate, so following it as an alias would lead back here.
+                if import.alias.as_deref() == Some(*name) && !(leading && import.raw == *name) {
                     matched = true;
                     let path: Vec<_> = import.raw.split("::").chain(rest.iter().copied()).collect();
-                    self.follow(file, &path, origin, seen, busy, found);
+                    self.follow(file, &path, true, walk, found);
                 }
             }
             if matched {
                 return;
             }
-            if let Some(library) = self.library(file, name) {
-                self.follow(library, rest, origin, seen, busy, found);
+            if leading && let Some(library) = self.library(file, name) {
+                self.follow(library, rest, false, walk, found);
             }
         }
         // Resolving a glob's own path must not expand the globs beside it, or every unknown
         // name would try all their combinations.
-        if busy.contains(&file) {
+        if walk.busy.contains(&file) {
             return;
         }
         let mut modules = HashSet::new();
-        busy.push(file);
+        walk.busy.push(file);
+        let seen = std::mem::take(&mut walk.seen);
         for glob in globs {
             let prefix = glob.raw.trim_end_matches('*').trim_end_matches("::");
             let prefix: Vec<_> = prefix.split("::").filter(|part| !part.is_empty()).collect();
-            self.follow(
-                file,
-                &prefix,
-                origin,
-                &mut HashSet::new(),
-                busy,
-                &mut modules,
-            );
+            walk.seen.clear();
+            self.follow(file, &prefix, true, walk, &mut modules);
         }
-        busy.pop();
+        walk.seen = seen;
+        walk.busy.pop();
         for (module, item) in modules {
             if item.is_none() {
-                self.follow(module, path, origin, seen, busy, found);
+                self.follow(module, path, false, walk, found);
             }
         }
     }
@@ -1436,14 +1430,7 @@ impl<'a> RustApi<'a> {
                 let raw = import.raw.trim_end_matches('*').trim_end_matches("::");
                 let path: Vec<_> = raw.split("::").collect();
                 let mut found = HashSet::new();
-                tree.follow(
-                    file,
-                    &path,
-                    file,
-                    &mut HashSet::new(),
-                    &mut Vec::new(),
-                    &mut found,
-                );
+                tree.follow(file, &path, true, &mut Walk::new(file), &mut found);
                 for (target, name) in found {
                     match name {
                         // Items are not tied to the inline module that holds them.

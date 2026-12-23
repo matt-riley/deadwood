@@ -801,3 +801,48 @@ fn many_rust_globs_resolve_without_retrying_each_other() {
         r.findings
     );
 }
+
+#[test]
+fn only_the_first_segment_of_a_rust_path_names_a_crate() {
+    let f = Fixture::new(&[
+        (
+            "Cargo.toml",
+            "[workspace]\nmembers=['core','config','facade','app']\n",
+        ),
+        (
+            "core/Cargo.toml",
+            "[package]\nname='my-core'\nversion='0.1.0'\n",
+        ),
+        (
+            "core/src/lib.rs",
+            "pub mod tools;\npub fn plain_reexport() {}",
+        ),
+        ("core/src/tools.rs", ""),
+        (
+            "config/Cargo.toml",
+            "[package]\nname='config'\nversion='0.1.0'\n",
+        ),
+        ("config/src/lib.rs", "pub fn stray() {}\npub fn called() {}"),
+        (
+            "facade/Cargo.toml",
+            "[package]\nname='facade'\nversion='0.1.0'\n[dependencies]\nmy-core={path='../core'}\n",
+        ),
+        ("facade/src/lib.rs", "pub use my_core;"),
+        (
+            "app/Cargo.toml",
+            "[package]\nname='app'\nversion='0.1.0'\n[dependencies]\nmy-core={path='../core'}\nfacade={path='../facade'}\nconfig={path='../config'}\n",
+        ),
+        (
+            "app/src/main.rs",
+            "mod helper;\nuse my_core::tools::config;\nfn main() { helper::stray(); facade::my_core::plain_reexport(); helper::go(); }",
+        ),
+        (
+            "app/src/helper.rs",
+            "pub fn stray() {}\npub fn go() { config::called() }",
+        ),
+    ]);
+    let p =
+        discover::discover_with(f.path(), None, true, |c| c.include_entry_exports = true).unwrap();
+    let r = report::build(&p, &resolve::build(&p));
+    assert_eq!(kinds(&r, "unused_symbol"), ["stray"], "{:?}", r.findings);
+}
