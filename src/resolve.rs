@@ -1169,23 +1169,24 @@ impl<'a> RustModules<'a> {
                 self.follow(source, &path, source, &mut seen, &mut found);
             }
         }
-        found
+        found.into_iter().map(|(file, _)| file).collect()
     }
 
+    /// Collects what `path` names from `file`: a module's file, or an item and its file.
     fn follow(
         &self,
         file: usize,
         path: &[&'a str],
         origin: usize,
         seen: &mut HashSet<(usize, Vec<&'a str>)>,
-        found: &mut HashSet<usize>,
+        found: &mut HashSet<(usize, Option<&'a str>)>,
     ) {
         // Re-exports can refer to each other, growing the path each time round.
         if path.len() > 16 || !seen.insert((file, path.to_vec())) {
             return;
         }
         let Some((name, rest)) = path.split_first() else {
-            found.insert(file);
+            found.insert((file, None));
             return;
         };
         let modules = match *name {
@@ -1211,11 +1212,11 @@ impl<'a> RustModules<'a> {
         });
         let (globs, named): (Vec<_>, Vec<_>) = uses.partition(|i| i.raw.ends_with('*'));
         if *name == "*" {
-            found.insert(file);
+            found.insert((file, None));
         } else {
             let mut matched = record.symbols.iter().any(|s| s.name == *name);
             if matched {
-                found.insert(file);
+                found.insert((file, Some(*name)));
             }
             for import in named {
                 if import.alias.as_deref() == Some(*name) {
@@ -1253,6 +1254,111 @@ impl<'a> RustModules<'a> {
         }
         roots
     }
+}
+
+/// What Rust library crates expose to other crates.
+pub(crate) struct RustApi<'a> {
+    project: &'a Project,
+    modules: HashSet<usize>,
+    items: HashSet<(usize, &'a str)>,
+    /// Exposed types by the manifest of their crate, since any file can hold their methods.
+    types: HashSet<(&'a Path, &'a str)>,
+}
+
+impl<'a> RustApi<'a> {
+    pub(crate) fn new(project: &'a Project) -> Self {
+        let mut api = Self {
+            project,
+            modules: HashSet::new(),
+            items: HashSet::new(),
+            types: HashSet::new(),
+        };
+        let mut stack: Vec<_> = (0..project.files.len())
+            .filter(|i| {
+                project.files[*i].language == Language::Rust
+                    && project.owner(*i).is_some_and(|m| {
+                        m.library.as_ref().is_some_and(|library| {
+                            m.path.parent().unwrap_or(&project.root).join(library)
+                                == project.files[*i].path
+                        })
+                    })
+            })
+            .collect();
+        if stack.is_empty() {
+            return api;
+        }
+        let tree = RustModules::new(project);
+        while let Some(file) = stack.pop() {
+            if !api.modules.insert(file) {
+                continue;
+            }
+            for import in project.files[file].imports.iter().filter(|i| i.public) {
+                if import.kind == ImportKind::RustModule {
+                    stack.extend(
+                        tree.children
+                            .get(&(file, import.raw.as_str()))
+                            .into_iter()
+                            .flatten(),
+                    );
+                    continue;
+                }
+                if import.kind != ImportKind::RustUse {
+                    continue;
+                }
+                // A glob exposes the public contents of the module it names.
+                let raw = import.raw.trim_end_matches('*').trim_end_matches("::");
+                let path: Vec<_> = raw.split("::").collect();
+                let mut found = HashSet::new();
+                tree.follow(file, &path, file, &mut HashSet::new(), &mut found);
+                for (target, name) in found {
+                    match name {
+                        // Items are not tied to the inline module that holds them.
+                        Some(name) if !inline_module(&project.files[target], name) => {
+                            api.items.insert((target, name));
+                        }
+                        _ => stack.push(target),
+                    }
+                }
+            }
+        }
+        for (index, file) in project.files.iter().enumerate() {
+            let Some(manifest) = project.owner(index) else {
+                continue;
+            };
+            for symbol in &file.symbols {
+                if symbol.kind == crate::model::SymbolKind::Type
+                    && symbol.public
+                    && api.exposes(index, symbol)
+                {
+                    api.types.insert((&manifest.path, &symbol.name));
+                }
+            }
+        }
+        api
+    }
+
+    pub(crate) fn exposes(&self, file: usize, symbol: &crate::model::SymbolDefinition) -> bool {
+        self.modules.contains(&file)
+            || match &symbol.owner {
+                Some(owner) => self
+                    .project
+                    .owner(file)
+                    .is_some_and(|m| self.types.contains(&(m.path.as_path(), owner.as_str()))),
+                None => self.items.contains(&(file, symbol.name.as_str())),
+            }
+    }
+}
+
+fn inline_module(file: &crate::model::FileRecord, name: &str) -> bool {
+    file.symbols.iter().any(|s| {
+        s.name == name
+            && s.contract
+            && file
+                .source
+                .lines()
+                .nth(s.line.saturating_sub(1) as usize)
+                .is_some_and(|line| line.contains(&format!("mod {name}")))
+    })
 }
 
 fn rust_candidates(

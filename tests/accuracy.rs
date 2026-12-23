@@ -651,3 +651,47 @@ fn main() {
         r.findings
     );
 }
+
+#[test]
+fn rust_library_reexports_are_public_api() {
+    let f = Fixture::new(&[
+        ("Cargo.toml", CARGO),
+        (
+            "src/lib.rs",
+            "mod standard; mod extra; mod hidden; mod deep; mod util;\npub use standard::{Standard, helper as assist};\npub use crate::deep::*;\npub use util::tools;\npub(crate) use hidden::Secret;\nuse hidden::Quiet;\npub mod prelude { pub use super::standard::preluded; }",
+        ),
+        (
+            "src/standard.rs",
+            "pub struct Standard;\nimpl Standard {\n    pub fn open() {}\n    fn private(&self) {}\n    pub(crate) fn internal(&self) {}\n}\npub fn helper() {}\npub fn preluded() {}\npub fn other() {}",
+        ),
+        (
+            "src/extra.rs",
+            "use crate::Standard;\nimpl Standard {\n    pub fn more(&self) {}\n}",
+        ),
+        (
+            "src/hidden.rs",
+            "pub struct Secret;\nimpl Secret {\n    pub fn reveal() {}\n}\npub struct Quiet;\nimpl Quiet {\n    pub fn hush() {}\n}",
+        ),
+        (
+            "src/deep.rs",
+            "mod inner;\nuse inner::*;\npub use self::inner::Buried;\npub fn globbed() {}",
+        ),
+        (
+            "src/deep/inner.rs",
+            "pub struct Buried;\nimpl Buried {\n    pub fn dig(&self) {}\n}\npub fn lost() {}",
+        ),
+        ("src/util.rs", "pub mod tools;\npub fn stray() {}"),
+        ("src/util/tools.rs", "pub fn hammer() {}"),
+    ]);
+    let r = f.report();
+    let mut found = kinds(&r, "unused_symbol");
+    found.sort();
+    assert_eq!(
+        found,
+        [
+            "hush", "internal", "lost", "other", "private", "reveal", "stray"
+        ],
+        "{:?}",
+        r.findings
+    );
+}
