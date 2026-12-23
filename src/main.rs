@@ -1,7 +1,7 @@
 use clap::{Parser, ValueEnum};
 use deadwood_cli::{
     baseline::{self, Baseline},
-    discover,
+    discover, explain,
     model::{Graph, Project, Report},
     output, report, resolve,
     since::Since,
@@ -16,21 +16,32 @@ use std::{
 #[command(
     name = "deadwood",
     version,
-    about = "Find unused files, dependencies and symbols in TypeScript, Go, Rust and Lua"
+    about = "Find unused files, dependencies and symbols in TypeScript, Go, Rust and Lua",
+    after_help = "Commands, given as the first argument:\n  \
+        deadwood init [PATH]            Write a starter deadwood.toml\n  \
+        deadwood explain <ID|KIND>      Explain a finding or an issue type\n\n\
+        To scan a directory with one of those names, write it as ./init."
 )]
 struct Cli {
+    /// Project directory to scan, or a file in it to scan that file's directory
     #[arg(default_value = ".")]
     path: PathBuf,
+    /// Output format
     #[arg(long,value_enum,default_value_t=Format::Json)]
     format: Format,
+    /// Limit JSON output to about this many tokens, at four bytes each; 0 means no limit
     #[arg(long, default_value_t = 4000)]
     max_tokens: usize,
+    /// Scan tests even if the configuration leaves them out
     #[arg(long, conflicts_with = "exclude_tests")]
     include_tests: bool,
+    /// Leave tests out of the scan
     #[arg(long)]
     exclude_tests: bool,
+    /// Check every issue type, and the exports of entry files
     #[arg(long)]
     all: bool,
+    /// Use this configuration file instead of deadwood.toml in the project root
     #[arg(long)]
     config: Option<PathBuf>,
     /// Leave out findings recorded in this file, and fail only on the others
@@ -43,68 +54,100 @@ struct Cli {
     /// elsewhere that the merge base did not have (this scans the merge base too)
     #[arg(long, value_name = "GIT_REF")]
     since: Option<String>,
+    /// Lowest severity that makes the exit status 1; `high` needs an error with high confidence
     #[arg(long,value_enum,default_value_t=FailOn::Error)]
     fail_on: FailOn,
+    /// Leave out tests and development dependencies
     #[arg(long)]
     production: bool,
+    /// Like --production, and stop workspaces using their parent's dependencies
     #[arg(long)]
     strict: bool,
+    /// Report unused exports of entry files and libraries too
     #[arg(long)]
     include_entry_exports: bool,
+    /// Check only these issue types, separated by commas
     #[arg(long, value_delimiter = ',')]
     include: Vec<String>,
+    /// Skip these issue types, separated by commas
     #[arg(long, value_delimiter = ',')]
     exclude: Vec<String>,
+    /// Report only packages with this name or directory; takes globs, and `!` to leave out
     #[arg(long, short = 'W')]
     workspace: Vec<String>,
+    /// Scan files that gitignore rules leave out
     #[arg(long)]
     no_gitignore: bool,
+    /// Add the references to every file, export and dependency to the report
     #[arg(long)]
     trace: bool,
+    /// Add the references to files matching this path or glob
     #[arg(long)]
     trace_file: Option<String>,
+    /// Add the references to exports with this name
     #[arg(long)]
     trace_export: Option<String>,
+    /// Add the references to this dependency
     #[arg(long)]
     trace_dependency: Option<String>,
+    /// Print scan counts and entry points to stderr
     #[arg(long)]
     debug: bool,
+    /// Print the time taken by each stage to stderr
     #[arg(long)]
     performance: bool,
+    /// Print the total time taken to stderr
     #[arg(long)]
     duration: bool,
+    /// Print memory use to stderr
     #[arg(long)]
     memory: bool,
+    /// Apply safe fixes to the reported errors, after backing up the files
     #[arg(long, conflicts_with = "watch")]
     fix: bool,
+    /// Show what --fix would change without writing anything
     #[arg(long, requires = "fix")]
     dry_run: bool,
+    /// Let --fix delete unused files
     #[arg(long, requires = "fix")]
     allow_remove_files: bool,
+    /// Run this command after --fix and undo the fixes if it fails; needed to edit Cargo.toml, go.mod and rockspecs
     #[arg(long, requires = "fix")]
     verify_command: Option<String>,
+    /// Keep parsed files in .deadwood-cache to speed up later scans
     #[arg(long)]
     cache: bool,
+    /// Keep the parse cache in this directory
     #[arg(long)]
     cache_location: Option<PathBuf>,
+    /// Scan again whenever a file changes
     #[arg(long)]
     watch: bool,
+    /// Stop --watch after this many scans
     #[arg(long, hide = true)]
     watch_count: Option<usize>,
+    /// Milliseconds between checks for changes with --watch
     #[arg(long, default_value_t = 200)]
     watch_interval: u64,
+    /// Pass the JSON report through this command before output; can be repeated
     #[arg(long)]
     preprocessor: Vec<String>,
+    /// Print the output of this command, which gets the JSON report on stdin
     #[arg(long)]
     reporter: Option<String>,
+    /// Allow the commands under [compilers] in the configuration to run
     #[arg(long)]
     allow_compilers: bool,
+    /// Cargo features to enable, separated by commas
     #[arg(long, value_delimiter = ',')]
     features: Vec<String>,
+    /// Enable every Cargo feature
     #[arg(long)]
     all_features: bool,
+    /// Leave out default Cargo features
     #[arg(long)]
     no_default_features: bool,
+    /// Go build tags to enable, separated by commas
     #[arg(long, value_delimiter = ',')]
     go_tags: Vec<String>,
     /// Use the Go compiler (executes trusted Go tooling; offline by default)
@@ -116,8 +159,42 @@ struct Cli {
     /// Maximum seconds for Go adapter compilation and analysis
     #[arg(long, default_value_t = 120, value_parser = clap::value_parser!(u64).range(1..=3600))]
     go_timeout: u64,
+    /// Rust target triple, or Go target such as linux/amd64
     #[arg(long)]
     target: Option<String>,
+}
+/// Kept apart from `Cli` so that these words are only commands as the first argument.
+#[derive(Debug, Parser)]
+#[command(name = "deadwood", version)]
+enum Command {
+    /// Write a starter deadwood.toml with detected settings
+    Init {
+        /// Directory in the project; the file goes in the project root
+        #[arg(default_value = ".")]
+        path: PathBuf,
+        /// Replace an existing deadwood.toml
+        #[arg(long)]
+        force: bool,
+        /// Output format
+        #[arg(long, value_enum, default_value_t = InitFormat::Json)]
+        format: InitFormat,
+    },
+    /// Explain a finding or an issue type: what it means, why it is reported and what to do
+    ///
+    /// To explain a finding, give the same path and flags as the scan that reported it. Findings
+    /// that --baseline or --since would leave out can still be explained.
+    Explain {
+        /// Finding id, or issue type such as unused_export
+        #[arg(value_name = "ID|KIND")]
+        subject: String,
+        #[command(flatten)]
+        scan: Box<Cli>,
+    },
+}
+#[derive(Clone, Copy, Debug, ValueEnum)]
+enum InitFormat {
+    Json,
+    Text,
 }
 #[derive(Clone, Copy, Debug, ValueEnum)]
 enum Format {
@@ -136,14 +213,93 @@ enum FailOn {
     Warn,
 }
 fn main() -> ExitCode {
-    let cli = Cli::parse();
-    match run(&cli) {
+    let result = if is_command() {
+        match Command::parse() {
+            Command::Init {
+                path,
+                force,
+                format,
+            } => init(&path, force, format),
+            Command::Explain { subject, scan } => explain(&subject, &scan),
+        }
+    } else {
+        run(&Cli::parse())
+    };
+    match result {
         Ok(code) => ExitCode::from(code),
         Err(e) => {
             eprintln!("deadwood: {e}");
             ExitCode::from(2)
         }
     }
+}
+/// `init` and `explain` are commands only as the first argument. Alone, they still scan a path of
+/// that name if there is one, as they did before the commands existed.
+fn is_command() -> bool {
+    let mut args = std::env::args_os().skip(1);
+    let Some(word) = args.next().filter(|w| w == "init" || w == "explain") else {
+        return false;
+    };
+    if args.next().is_none() && Path::new(&word).exists() {
+        let word = word.to_string_lossy();
+        eprintln!(
+            "deadwood: scanning ./{word}; for the command, run `deadwood {word} {}`",
+            if word == "init" { "." } else { "<id or kind>" }
+        );
+        return false;
+    }
+    true
+}
+fn init(path: &Path, force: bool, format: InitFormat) -> Result<u8, String> {
+    let starter = deadwood_cli::init::write(path, force)?;
+    println!(
+        "{}",
+        match format {
+            InitFormat::Json => serde_json::to_string(&starter).map_err(|e| e.to_string())?,
+            InitFormat::Text => starter.text(),
+        }
+    );
+    Ok(0)
+}
+fn explain(target: &str, cli: &Cli) -> Result<u8, String> {
+    if !matches!(cli.format, Format::Json | Format::Text) {
+        return Err("explain supports --format json and text".into());
+    }
+    if cli.fix || cli.watch || cli.write_baseline.is_some() {
+        return Err("explain cannot be used with --fix, --watch or --write-baseline".into());
+    }
+    let mut explanation = if let Some(kind) = explain::kind(target) {
+        kind
+    } else if explain::is_id(target) {
+        let project = discover_project(cli)?;
+        let graph = resolve::build(&project);
+        let mut report = report::build(&project, &graph);
+        deadwood_cli::fix::mark_fixable(&project, &mut report);
+        report
+            .findings
+            .iter()
+            .find(|f| f.id.eq_ignore_ascii_case(target))
+            .and_then(|f| explain::finding(&project, &graph, &report, f))
+            .ok_or_else(|| {
+                format!(
+                    "no finding has the id {target}. It may be fixed or suppressed, or need the \
+                     path and flags of the scan that reported it"
+                )
+            })?
+    } else {
+        return Err(format!(
+            "unknown finding id or issue type: {target}. The issue types are {}",
+            report::ISSUE_TYPES.join(", ")
+        ));
+    };
+    println!(
+        "{}",
+        match cli.format {
+            Format::Json => explanation.json(cli.max_tokens)?,
+            _ => explanation.text(),
+        }
+    );
+    Ok(0)
 }
 fn run(cli: &Cli) -> Result<u8, String> {
     // Even the minimal v1 verdict can take 80 bytes with a 64-bit dropped count.
@@ -450,4 +606,25 @@ fn present(cli: &Cli, project: &Project, findings: Report) -> Result<String, Str
             Format::GithubActions => output::github(&presented),
         }
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use clap::CommandFactory;
+
+    #[test]
+    fn every_argument_has_a_description() {
+        let commands = Command::command();
+        for command in commands.get_subcommands().chain([&Cli::command()]) {
+            for argument in command.get_arguments() {
+                assert!(
+                    argument.get_help().is_some(),
+                    "{} {}",
+                    command.get_name(),
+                    argument.get_id()
+                );
+            }
+        }
+    }
 }

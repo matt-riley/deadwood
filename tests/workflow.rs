@@ -708,3 +708,229 @@ fn filters_keep_every_format_valid() {
     assert!(run("markdown").contains("3 findings hidden"));
     assert!(run("text").contains("3 findings hidden"));
 }
+
+fn config(f: &Fixture) -> String {
+    std::fs::read_to_string(f.path().join("deadwood.toml")).unwrap()
+}
+
+#[test]
+fn init_writes_detected_settings_once() {
+    let f = Fixture::new(&[
+        ("package.json", "{}"),
+        ("src/index.ts", "import '../shared/fixtures/data';"),
+        ("shared/fixtures/data.ts", "console.log(1);"),
+        ("tests/fixtures/app/index.ts", "import './missing';"),
+        ("plugin/setup.lua", "print(1)"),
+    ]);
+    let output = deadwood(f.path(), &["init"]);
+    assert_eq!(output.status.code(), Some(0), "{}", stderr(&output));
+    let starter = json(&output);
+    assert_eq!(starter["replaced"], false);
+    assert_eq!(starter["languages"]["Lua"], 1);
+    assert_eq!(starter["entries"], serde_json::json!(["src/index.ts"]));
+    // The other fixture directory is left in because source code imports it.
+    assert_eq!(starter["exclude"], serde_json::json!(["tests/fixtures"]));
+    assert_eq!(starter["plugins"], serde_json::json!(["neovim"]));
+    let text = config(&f);
+    assert!(text.contains("exclude = [\"tests/fixtures\"]"), "{text}");
+    let report = scan(&f, &[], 0);
+    assert_eq!(report["summary"]["files"], 3);
+    assert!(findings(&report).is_empty());
+
+    f.write("deadwood.toml", "strict = true # mine\n");
+    for args in [&["init"][..], &["init", "."], &["init", "src"]] {
+        let output = deadwood(f.path(), args);
+        assert_eq!(output.status.code(), Some(2));
+        assert!(stderr(&output).contains("--force"));
+        assert_eq!(config(&f), "strict = true # mine\n");
+    }
+    // A broken file must not stop its own replacement.
+    f.write("deadwood.toml", "strict = ");
+    let output = deadwood(f.path(), &["init", "--force", "--format", "text"]);
+    assert_eq!(output.status.code(), Some(0), "{}", stderr(&output));
+    assert!(String::from_utf8_lossy(&output.stdout).starts_with("replaced "));
+    assert_eq!(config(&f), text);
+}
+
+#[test]
+fn every_commented_setting_in_a_starter_file_is_valid() {
+    let f = Fixture::new(&[("package.json", "{}"), ("lib/a.ts", "console.log(1)")]);
+    let starter = json(&deadwood(f.path(), &["init", "."]));
+    assert_eq!(starter["entries"], serde_json::json!([]));
+    let text = config(&f);
+    assert!(text.contains("No entry points were found"));
+    let enabled: Vec<_> = text
+        .lines()
+        .map(|line| {
+            let setting = line.strip_prefix("# ").unwrap_or(line);
+            if setting.starts_with('[') || setting.contains(" = ") {
+                setting.replace("src/main.ts", "lib/a.ts")
+            } else {
+                line.into()
+            }
+        })
+        .collect();
+    assert!(enabled.iter().filter(|l| !l.starts_with('#')).count() > 6);
+    f.write("deadwood.toml", &enabled.join("\n"));
+    scan(&f, &[], 0);
+}
+
+#[test]
+fn command_words_are_paths_unless_they_come_first_with_something_to_do() {
+    let project = [
+        ("package.json", "{}"),
+        ("init/package.json", "{}"),
+        ("init/src/index.ts", "console.log(1)"),
+        ("explain/package.json", "{}"),
+        ("explain/src/index.ts", "console.log(1)"),
+        ("src/index.ts", "console.log(1)"),
+        ("src/two.ts", "import './index';"),
+    ];
+    let f = Fixture::new(&project);
+    for args in [
+        &["init"][..],
+        &["explain"],
+        &["./init"],
+        &["./init", "--format", "json"],
+        &["--format", "json", "init"],
+        &["--", "init"],
+    ] {
+        let output = deadwood(f.path(), args);
+        assert_eq!(
+            output.status.code(),
+            Some(0),
+            "{args:?}: {}",
+            stderr(&output)
+        );
+        assert_eq!(json(&output)["summary"]["files"], 1, "{args:?}");
+        assert_eq!(
+            stderr(&output).contains("for the command, run"),
+            args.len() == 1 && !args[0].starts_with('.'),
+            "{args:?}"
+        );
+    }
+    assert!(!f.path().join("deadwood.toml").exists());
+    assert!(!f.path().join("init/deadwood.toml").exists());
+
+    let explained = deadwood(f.path(), &["explain", "cycle"]);
+    assert_eq!(json(&explained)["kind"], "cycle");
+    assert_eq!(deadwood(f.path(), &["init", "."]).status.code(), Some(0));
+    assert!(f.path().join("deadwood.toml").exists());
+
+    // Without such a path the word alone is the command.
+    let f = Fixture::new(&project[..1]);
+    assert_eq!(deadwood(f.path(), &["explain"]).status.code(), Some(2));
+    assert_eq!(deadwood(f.path(), &["init"]).status.code(), Some(0));
+    assert!(f.path().join("deadwood.toml").exists());
+}
+
+#[test]
+fn every_issue_type_can_be_explained() {
+    let f = Fixture::new(&[]);
+    for kind in deadwood_cli::report::ISSUE_TYPES {
+        let output = deadwood(f.path(), &["explain", kind]);
+        assert_eq!(output.status.code(), Some(0), "{kind}");
+        let explained = json(&output);
+        assert_eq!(explained["kind"], *kind);
+        for key in ["meaning", "configure"] {
+            assert!(!explained[key].as_str().unwrap().is_empty());
+        }
+        for key in ["why", "fix", "suppress"] {
+            assert!(!explained[key].as_array().unwrap().is_empty());
+        }
+    }
+    let output = deadwood(f.path(), &["explain", "unused_fil"]);
+    assert_eq!(output.status.code(), Some(2));
+    assert!(stderr(&output).contains("unused_file"));
+}
+
+#[test]
+fn explaining_a_finding_shows_its_evidence_and_ways_out_that_work() {
+    let f = mixed();
+    f.write("src/also-dead.ts", "import {dead} from './dead'; dead;");
+    let all = ids(&scan(&f, &[], 1));
+    let explain = |kind: &str, name: &str| {
+        let id = &all[&(kind.to_string(), name.to_string())];
+        let output = deadwood(f.path(), &["explain", id]);
+        assert_eq!(output.status.code(), Some(0), "{}", stderr(&output));
+        let explained = json(&output);
+        assert_eq!(explained["finding"]["id"], **id);
+        assert_eq!(explained["complete"], true);
+        explained
+    };
+    let file = explain("unused_file", "src/dead.ts");
+    assert_eq!(
+        file["traces"][0]["references"],
+        serde_json::json!(["src/also-dead.ts"])
+    );
+    assert!(
+        file["fix"]
+            .to_string()
+            .contains("--fix --allow-remove-files")
+    );
+    assert!(
+        file["suppress"]
+            .to_string()
+            .contains("deadwood-ignore: unused_file")
+    );
+
+    let dependency = explain("unused_dependency", "old");
+    assert_eq!(dependency["traces"][0]["kind"], "dependency");
+    let ways = dependency["suppress"].to_string();
+    assert!(ways.contains("ignore_dependencies") && !ways.contains("deadwood-ignore"));
+
+    let export = explain("unused_export", "spare");
+    assert_eq!(export["traces"][0]["kind"], "export");
+    let way = export["suppress"][0].as_str().unwrap();
+    let comment = way.split('`').nth(1).unwrap();
+    f.write(
+        "src/leaf.ts",
+        &format!("export const a = 1;\nexport {{ a as b }};\n{comment}\nexport const spare = 2;\n"),
+    );
+    let after = ids(&scan(&f, &[], 1));
+    let key = ("unused_export".to_string(), "spare".to_string());
+    assert!(!after.contains_key(&key));
+
+    let output = deadwood(f.path(), &["explain", &all[&key]]);
+    assert_eq!(output.status.code(), Some(2));
+    assert!(stderr(&output).contains("no finding has the id"));
+}
+
+#[test]
+fn explain_takes_scan_flags_and_stays_within_its_budget() {
+    let f = mixed();
+    for i in 0..200 {
+        f.write(&format!("src/dead{i}.ts"), "import './dead';");
+    }
+    let id =
+        ids(&scan(&f, &[], 1))[&("unused_file".to_string(), "src/dead.ts".to_string())].clone();
+    let output = deadwood(f.path(), &["explain", &id, ".", "--max-tokens", "800"]);
+    assert_eq!(output.status.code(), Some(0), "{}", stderr(&output));
+    assert!(output.stdout.len() <= 3201);
+    let shown = json(&output);
+    assert_eq!(
+        shown["traces"][0]["references"].as_array().unwrap().len() as u64
+            + shown["references_not_shown"].as_u64().unwrap(),
+        200
+    );
+    let text = deadwood(f.path(), &["explain", &id, "--format", "text"]);
+    let text = String::from_utf8(text.stdout).unwrap();
+    for part in ["Why:", "Fix:", "Suppress:", "Configure:", "src/dead199.ts"] {
+        assert!(text.contains(part), "{part}");
+    }
+    // The finding only exists with this flag.
+    let entry = scan(&f, &["--include-entry-exports"], 1);
+    f.write(
+        "src/index.ts",
+        "import {a} from './leaf'; import 'undeclared'; console.log(a);\nexport const api = 1;",
+    );
+    let id = ids(&scan(&f, &["--include-entry-exports"], 1))
+        [&("unused_export".to_string(), "api".to_string())]
+        .clone();
+    assert!(!ids(&entry).values().any(|other| *other == id));
+    assert_eq!(deadwood(f.path(), &["explain", &id]).status.code(), Some(2));
+    let args = ["explain", &id, "--include-entry-exports"];
+    assert_eq!(deadwood(f.path(), &args).status.code(), Some(0));
+    let output = deadwood(f.path(), &["explain", &id, "--fix"]);
+    assert_eq!(output.status.code(), Some(2));
+}

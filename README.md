@@ -324,6 +324,31 @@ incomplete analysis still exits 2. `--fix` only changes findings that are left,
 and the counts above show how many it passed over. Files edited by `--fix` do
 not count as changed in its rescan.
 
+## Starting out and understanding findings
+
+```console
+deadwood init
+deadwood explain unused_export
+deadwood explain 568c649174bae5e2 --format text
+```
+
+`deadwood init [PATH]` writes a starter `deadwood.toml` in the project root. It
+lists the entry points found without any settings, excludes fixture directories
+that no other code imports, and turns on the Neovim or LÖVE conventions if they
+apply. An existing file is only replaced with `--force`.
+
+`deadwood explain <kind>` describes an issue type. `deadwood explain <id> [PATH]`
+scans the project and explains one finding: what it means, the evidence and
+references behind it, how to fix it (and whether `--fix` can), and how to
+suppress or configure it. Give it the path and flags of the scan that reported
+the finding; `--baseline` and `--since` do not hide anything from it. Both
+commands print JSON unless given `--format text`.
+
+`init` and `explain` are commands only as the first argument. On its own, either
+word still scans a file or directory of that name if there is one, with a note on
+stderr; `deadwood init .` always runs the command and `deadwood ./init` always
+scans the directory.
+
 ## Compiler-backed Go
 
 The default scan stays parser-only. `--semantic-go` opts into Go's compiler
