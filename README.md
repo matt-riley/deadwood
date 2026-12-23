@@ -4,6 +4,32 @@ Find unused files, dependencies and symbols in TypeScript/JavaScript, Go, Rust,
 and Lua projects. Deadwood is a Rust CLI for humans and agents: JSON is the
 default, with bounded output, evidence, severity and analysis-completeness flags.
 
+## Install
+
+With [Homebrew](https://brew.sh), on macOS or Linux:
+
+```console
+brew install matt-riley/tools/deadwood
+```
+
+Each [release](https://github.com/matt-riley/deadwood/releases) has a binary for
+macOS and Linux (glibc), as `deadwood_<darwin|linux>_<amd64|arm64>.tar.gz`, and a
+`checksums.txt`. For example, on Apple Silicon:
+
+```console
+curl -fsSLO https://github.com/matt-riley/deadwood/releases/download/v0.1.5/deadwood_darwin_arm64.tar.gz
+curl -fsSLO https://github.com/matt-riley/deadwood/releases/download/v0.1.5/checksums.txt
+shasum -a 256 --check --ignore-missing checksums.txt
+tar -xzf deadwood_darwin_arm64.tar.gz
+./deadwood --version
+```
+
+Or build from source with a current stable Rust toolchain and a C compiler:
+
+```console
+cargo install --locked --git https://github.com/matt-riley/deadwood --tag v0.1.5 deadwood-cli
+```
+
 ## Use
 
 ```console
@@ -63,6 +89,56 @@ not runtime execution traces.
 
 `--debug`, `--performance`, `--duration` and `--memory` write diagnostics
 to stderr without contaminating JSON. Memory reporting uses `ps` where available.
+
+### GitHub Actions
+
+This workflow annotates the lines of a pull request that have findings, and
+fails on any finding of `error` severity. GitHub shows only the first ten error
+annotations of a step; the log has them all:
+
+```yaml
+name: Deadwood
+on:
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  deadwood:
+    runs-on: ubuntu-latest
+    env:
+      DEADWOOD_VERSION: v0.1.5
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Install Deadwood
+        working-directory: ${{ runner.temp }}
+        run: |
+          url="https://github.com/matt-riley/deadwood/releases/download/$DEADWOOD_VERSION"
+          curl -fsSLO "$url/deadwood_linux_amd64.tar.gz"
+          curl -fsSLO "$url/checksums.txt"
+          sha256sum --check --ignore-missing checksums.txt
+          tar -xzf deadwood_linux_amd64.tar.gz
+      - name: Find unused code
+        run: |
+          "$RUNNER_TEMP/deadwood" . --format github-actions
+```
+
+To send findings to code scanning instead, replace the last step with these two
+and add `security-events: write` to `permissions`. `--fail-on none` leaves the
+verdict to code scanning; incomplete analysis still fails the job.
+
+```yaml
+      - name: Find unused code
+        run: |
+          "$RUNNER_TEMP/deadwood" . --format sarif --fail-on none > "$RUNNER_TEMP/deadwood.sarif"
+      - uses: github/codeql-action/upload-sarif@536ab0cf61cdc964bbc218ac93b5274e7c297b2c # v4.39.7
+        if: ${{ !cancelled() }}
+        with:
+          sarif_file: ${{ runner.temp }}/deadwood.sarif
+```
 
 ## Analysis support
 
