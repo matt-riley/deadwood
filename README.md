@@ -248,8 +248,20 @@ without one they are skipped. Choose verification covering the profiles you
 intend to support. Default/anonymous expressions and native symbols are not
 blindly deleted.
 
-The planner rejects incomplete/unresolved analysis, stale snapshots, symlinks
-and escaped paths. Apply creates byte-exact backups under
+Incomplete analysis and unresolved references block fixes only in the packages
+they could affect: the package with the problem, everything it contains, declares,
+aliases or imports (transitively), and the manifests above it. A computed
+reference could name any file, so it blocks file and export edits everywhere;
+other packages' dependencies can still be removed if all of their code is already
+in use and they do not call the package with the reference. Imports of existing
+code that was not scanned are treated the same way. A missing file is assumed to
+use only what its package can reach. Problems that cannot be limited to a package,
+such as missing entries, unreadable files and failed compiler analysis, block
+every fix. `skipped_fixes` lists each skipped package, its finding count and the
+reasons; the exit code is still 2 when analysis is incomplete. If no safe fix
+remains, the run is refused.
+
+The planner rejects stale snapshots, symlinks and escaped paths. Apply creates byte-exact backups under
 `.deadwood-backup/<run>/`, writes atomically, verifies when requested and
 rescans. If a write or verification fails, rollback restores contents and permissions
 for uncontested files. It leaves concurrent edits alone and reports conflicts

@@ -167,6 +167,7 @@ fn run(cli: &Cli) -> Result<u8, String> {
                 }
             }
             findings.fixes = plan.actions;
+            findings.skipped_fixes = plan.skipped;
         }
         let code = if !findings.complete {
             2

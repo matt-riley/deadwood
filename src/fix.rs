@@ -1,10 +1,10 @@
 //! Conservative, backed-up source edits. Planning never writes.
 use crate::{
     lang,
-    model::{FixAction, Project, Report},
+    model::{FixAction, Project, Report, SkippedFixes},
 };
 use std::{
-    collections::{BTreeMap, HashSet},
+    collections::{BTreeMap, BTreeSet, HashSet},
     fs,
     io::Write,
     path::{Path, PathBuf},
@@ -20,6 +20,8 @@ pub struct Change {
 pub struct Plan {
     pub actions: Vec<FixAction>,
     pub changes: Vec<Change>,
+    /// Packages left alone because incomplete analysis could affect them.
+    pub skipped: Vec<SkippedFixes>,
     root: PathBuf,
     stamp: u64,
     config_input: Option<(PathBuf, u64)>,
@@ -34,15 +36,28 @@ pub fn plan_with(
     remove_files: bool,
     native: bool,
 ) -> Result<Plan, String> {
-    if !report.complete || report.summary.unresolved > 0 {
-        return Err("refusing fixes: analysis is incomplete or has unresolved references".into());
+    let refused = "refusing fixes: analysis is incomplete or has unresolved references";
+    let partial = !report.complete || report.summary.unresolved > 0;
+    if partial && report.scope.is_none() {
+        return Err(refused.into());
     }
     if !project.is_current() {
         return Err("refusing fixes: project changed since analysis".into());
     }
     let mut by_file = BTreeMap::<String, Vec<_>>::new();
+    let mut skipped = BTreeMap::<String, (usize, BTreeSet<String>)>::new();
     for finding in &report.findings {
         if finding.severity == "error" {
+            if let Some(scope) = report.scope.as_ref().filter(|_| partial)
+                && let Some((package, reasons)) = scope.skip(project, finding)
+            {
+                if fixable(finding, remove_files) {
+                    let entry = skipped.entry(package).or_default();
+                    entry.0 += 1;
+                    entry.1.extend(reasons);
+                }
+                continue;
+            }
             by_file
                 .entry(finding.file.clone())
                 .or_default()
@@ -56,6 +71,14 @@ pub fn plan_with(
         cache: project.config.cache.clone(),
         actions: Vec::new(),
         changes: Vec::new(),
+        skipped: skipped
+            .into_iter()
+            .map(|(package, (findings, reasons))| SkippedFixes {
+                package,
+                findings,
+                reasons: summarized(reasons),
+            })
+            .collect(),
     };
     for (file, issues) in by_file {
         let path = checked_path(&project.root, &file)?;
@@ -106,7 +129,32 @@ pub fn plan_with(
             });
         }
     }
+    if partial && plan.actions.is_empty() {
+        return Err(refused.into());
+    }
     Ok(plan)
+}
+fn fixable(finding: &crate::model::Finding, remove_files: bool) -> bool {
+    match finding.kind.as_str() {
+        "unused_file" => remove_files,
+        kind => matches!(
+            kind,
+            "unused_dependency"
+                | "unused_dev_dependency"
+                | "unused_catalog"
+                | "unused_export"
+                | "unused_type"
+        ),
+    }
+}
+/// Keeps the report short when one package has many problems.
+fn summarized(reasons: BTreeSet<String>) -> Vec<String> {
+    let hidden = reasons.len().saturating_sub(5);
+    let mut shown: Vec<_> = reasons.into_iter().take(5).collect();
+    if hidden > 0 {
+        shown.push(format!("{hidden} more"));
+    }
+    shown
 }
 fn replacement_for(
     project: &Project,

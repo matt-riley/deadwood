@@ -426,7 +426,7 @@ pub fn selected(path: &str, patterns: &[String]) -> bool {
             .any(|p| matches_pattern(path, p))
 }
 
-fn collect_candidates(
+pub(crate) fn collect_candidates(
     scan_root: &Path,
     root: &Path,
     config: &Config,

@@ -338,6 +338,11 @@ pub struct Report {
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub fixes: Vec<FixAction>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub skipped_fixes: Vec<SkippedFixes>,
+    /// What incomplete analysis could affect, or `None` if that is not known.
+    #[serde(skip)]
+    pub scope: Option<crate::scope::Scope>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub traces: Vec<Trace>,
     pub v: u8,
     pub complete: bool,
@@ -495,4 +500,12 @@ pub struct FixAction {
     pub file: String,
     pub action: String,
     pub names: Vec<String>,
+}
+
+/// Findings in one package left alone because incomplete analysis could contradict them.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct SkippedFixes {
+    pub package: String,
+    pub findings: usize,
+    pub reasons: Vec<String>,
 }

@@ -9,4 +9,5 @@ pub mod output;
 pub mod parse;
 pub mod report;
 pub mod resolve;
+pub mod scope;
 pub mod semantic;

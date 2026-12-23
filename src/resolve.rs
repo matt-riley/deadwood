@@ -312,6 +312,22 @@ pub fn resolve_import(project: &Project, source: usize, raw: &str, kind: ImportK
     }
     targets
 }
+/// Where a reference that matched no scanned file could have led.
+pub(crate) fn unresolved_candidates(project: &Project, unresolved: &Unresolved) -> Vec<PathBuf> {
+    let (source, raw) = (unresolved.file, unresolved.raw.as_str());
+    let dir = project
+        .owner(source)
+        .and_then(|m| m.path.parent())
+        .unwrap_or(&project.root);
+    match project.files[source].language {
+        Language::TypeScript | Language::Tsx => typescript_candidates(project, source, raw, dir),
+        Language::Rust => [ImportKind::RustModule, ImportKind::RustUse]
+            .into_iter()
+            .flat_map(|kind| rust_candidates(project, source, raw, kind, dir))
+            .collect(),
+        Language::Go | Language::Lua => Vec::new(),
+    }
+}
 fn scanned(project: &Project, candidates: Vec<PathBuf>) -> Vec<usize> {
     candidates
         .into_iter()

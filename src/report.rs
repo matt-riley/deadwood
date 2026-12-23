@@ -73,22 +73,17 @@ pub fn build(project: &Project, graph: &Graph) -> Report {
     });
     findings.dedup_by(|a, b| a.kind == b.kind && a.file == b.file && a.name == b.name);
     let complete = graph.semantic.iter().all(|g| g.complete)
-        && !diagnostics.iter().any(|d| {
-            matches!(
-                d.kind.as_str(),
-                "no_entrypoints"
-                    | "no_source_files"
-                    | "missing_entry"
-                    | "parse_error"
-                    | "unreadable_file"
-                    | "unsupported_analysis"
-                    | "dynamic_reference"
-                    | "semantic_error"
-            )
-        });
+        && !diagnostics.iter().any(|d| is_incomplete(&d.kind));
+    let scope = if complete && graph.unresolved.is_empty() {
+        None
+    } else {
+        incomplete_scope(project, graph, &diagnostics)
+    };
     Report {
         analysis: graph.semantic.iter().map(|g| g.summary()).collect(),
         fixes: Vec::new(),
+        skipped_fixes: Vec::new(),
+        scope,
         traces: Vec::new(),
         v: 1,
         complete,
@@ -121,6 +116,36 @@ pub fn build(project: &Project, graph: &Graph) -> Report {
         diagnostics,
         dropped: Dropped::default(),
     }
+}
+fn is_incomplete(kind: &str) -> bool {
+    matches!(
+        kind,
+        "no_entrypoints"
+            | "no_source_files"
+            | "missing_entry"
+            | "parse_error"
+            | "unreadable_file"
+            | "unsupported_analysis"
+            | "dynamic_reference"
+            | "semantic_error"
+    )
+}
+/// Only problems inside a known file can be limited to some packages.
+fn incomplete_scope(
+    project: &Project,
+    graph: &Graph,
+    diagnostics: &[OutputDiagnostic],
+) -> Option<crate::scope::Scope> {
+    let in_file =
+        |d: &&OutputDiagnostic| matches!(d.kind.as_str(), "parse_error" | "dynamic_reference");
+    if !graph.semantic.iter().all(|g| g.complete)
+        || diagnostics
+            .iter()
+            .any(|d| is_incomplete(&d.kind) && !in_file(&d))
+    {
+        return None;
+    }
+    crate::scope::Scope::new(project, graph, diagnostics.iter().filter(in_file).count())
 }
 pub fn finding(
     kind: &str,
@@ -411,6 +436,8 @@ pub fn render_json(mut report: Report, max_tokens: usize) -> String {
             trim(&mut report.traces, excess);
         } else if !report.diagnostics.is_empty() {
             trim(&mut report.diagnostics, excess);
+        } else if !report.skipped_fixes.is_empty() {
+            trim(&mut report.skipped_fixes, excess);
         } else {
             let minimal = json!({
                 "v": report.v,
@@ -442,6 +469,15 @@ pub fn render_text(report: &Report) -> String {
             fix.action,
             fix.file,
             fix.names.join(", ")
+        ));
+    }
+    for skipped in &report.skipped_fixes {
+        lines.push(format!(
+            "fixes skipped in {} ({} finding{}): {}",
+            skipped.package,
+            skipped.findings,
+            if skipped.findings == 1 { "" } else { "s" },
+            skipped.reasons.join("; ")
         ));
     }
     for trace in &report.traces {
@@ -1067,6 +1103,8 @@ mod tests {
         let report = super::Report {
             analysis: Vec::new(),
             fixes: Vec::new(),
+            skipped_fixes: Vec::new(),
+            scope: None,
             traces: Vec::new(),
             v: 1,
             complete: true,
