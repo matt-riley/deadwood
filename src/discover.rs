@@ -38,11 +38,30 @@ pub fn discover_with(
     config.production |= config.strict;
     validate_config(&config)?;
     let (stamp, mut unreadable) = crate::cache::snapshot_inputs(&root, config.cache.as_deref());
-    let (manifest, mut additional_manifests) = load_manifests(&root, &config)?;
-    let candidates = collect_candidates(&scan_root, &root, &config)?;
+    let (mut manifest, mut additional_manifests) = load_manifests(&root, &config)?;
+    let (mut candidates, deployments) = collect_candidates(&scan_root, &root, &config)?;
     if config.semantic_go {
         add_go_modules(&root, &config, &candidates, &mut additional_manifests);
     }
+    let mut manifests: Vec<_> = manifest
+        .iter_mut()
+        .chain(&mut additional_manifests)
+        .collect();
+    for path in deployments {
+        if let Err(message) = add_wrangler_config(&root, &path, &mut manifests) {
+            unreadable.push(message);
+        }
+    }
+    // Markdown is only code to the frameworks that render components in it.
+    candidates.retain(|path| {
+        !crate::component::is_content(path, &config)
+            || manifest.iter().chain(&additional_manifests).any(|m| {
+                m.path.parent().is_some_and(|dir| path.starts_with(dir))
+                    && m.dependencies
+                        .iter()
+                        .any(|d| crate::component::renders_content(&d.name, path))
+            })
+    });
     let results: Vec<_> = candidates
         .par_iter()
         .map(|path| {
@@ -133,6 +152,10 @@ pub fn discover_with(
         (!config.production || !f.is_test)
             && selected(&f.display_path, &config.project)
             && native_file_enabled(f, &config)
+            // It then matters only for what it imports.
+            && (!f.display_path.ends_with(".md")
+                || !f.imports.is_empty()
+                || !crate::component::is_content(&f.path, &config))
     });
     for file in &files {
         for message in &file.dynamic_references {
@@ -207,6 +230,11 @@ pub fn roots(project: &Project) -> (Vec<Root>, Vec<Diagnostic>) {
         for entry in entries {
             for index in entry_matches(project, &relative, entry) {
                 add_root(&mut roots, &mut seen, index, "package entry");
+            }
+        }
+        for entry in &manifest.platform_entries {
+            for index in entry_matches(project, "", entry) {
+                add_root(&mut roots, &mut seen, index, "platform entry");
             }
         }
         if !project.config.production {
@@ -294,6 +322,12 @@ fn tool_entry(project: &Project, index: usize, path: &str) -> bool {
     {
         return !project.config.production;
     }
+    // Content is found by collection or route, and ambient declarations by tsconfig.
+    if crate::component::is_content(Path::new(path), &project.config)
+        || path.ends_with(".d.ts") && ambient_declarations(&project.files[index].source)
+    {
+        return true;
+    }
     project
         .config
         .plugins
@@ -308,6 +342,15 @@ fn tool_entry(project: &Project, index: usize, path: &str) -> bool {
         .filter(|name| !project.config.production || *name != "storybook")
         .any(|name| plugin_entry(name, path))
 }
+/// Whether a declaration file takes effect without being imported.
+fn ambient_declarations(source: &str) -> bool {
+    source.contains("declare global")
+        || source.contains("declare module")
+        || !source
+            .lines()
+            .any(|line| line.starts_with("import ") || line.starts_with("export "))
+}
+
 pub(crate) fn plugin_entry(name: &str, path: &str) -> bool {
     let basename = Path::new(path)
         .file_name()
@@ -341,11 +384,60 @@ pub(crate) fn plugin_entry(name: &str, path: &str) -> bool {
                     .any(|n| basename.starts_with(&format!("{n}.")))
         }
         "@remix-run/dev" | "react-router" => path.starts_with("app/routes/"),
-        "astro" => path.starts_with("src/pages/"),
-        "@sveltejs/kit" => path.starts_with("src/routes/") && basename.starts_with('+'),
-        "nuxt" => ["pages/", "server/", "middleware/", "plugins/"]
+        "astro" => {
+            // Astro leaves names with a leading underscore out of routing.
+            path.strip_prefix("src/pages/")
+                .is_some_and(|route| !route.split('/').any(|part| part.starts_with('_')))
+                || [
+                    "src/middleware.",
+                    "src/middleware/index.",
+                    "src/actions.",
+                    "src/actions/index.",
+                    "src/content.config.",
+                    "src/content/config.",
+                    "src/live.config.",
+                ]
+                .iter()
+                .any(|p| path.starts_with(p))
+        }
+        "@sveltejs/kit" => {
+            path.starts_with("src/routes/") && basename.starts_with('+')
+                || [
+                    "src/hooks.",
+                    "src/params/",
+                    "src/service-worker.",
+                    "src/service-worker/index.",
+                    "src/instrumentation.server.",
+                ]
+                .iter()
+                .any(|p| path.starts_with(p))
+        }
+        "nuxt" => {
+            let path = ["app/", "src/"]
+                .iter()
+                .find_map(|dir| path.strip_prefix(dir))
+                .unwrap_or(path);
+            // Nuxt registers or imports everything in these directories by itself.
+            [
+                "pages/",
+                "server/",
+                "middleware/",
+                "plugins/",
+                "layouts/",
+                "components/",
+                "composables/",
+                "utils/",
+                "modules/",
+                "app.vue",
+                "error.vue",
+            ]
             .iter()
-            .any(|p| path.starts_with(p)),
+            .any(|p| path.starts_with(p))
+        }
+        "unplugin-vue-components" => path.starts_with("src/components/") && path.ends_with(".vue"),
+        "unplugin-vue-router" | "vite-plugin-pages" => path.starts_with("src/pages/"),
+        "vite-plugin-vue-layouts" => path.starts_with("src/layouts/"),
+        "vitepress" => path.contains(".vitepress/theme/index."),
         "storybook" => path.contains(".stories."),
         "neovim" => path.starts_with("plugin/") || path.starts_with("after/"),
         "love" => path == "conf.lua" || path == "main.lua",
@@ -434,7 +526,7 @@ pub(crate) fn collect_candidates(
     scan_root: &Path,
     root: &Path,
     config: &Config,
-) -> Result<Vec<PathBuf>, String> {
+) -> Result<(Vec<PathBuf>, Vec<PathBuf>), String> {
     let mut walker = WalkBuilder::new(scan_root);
     walker.standard_filters(!config.no_gitignore).hidden(false);
     walker.filter_entry(|entry| {
@@ -457,12 +549,19 @@ pub(crate) fn collect_candidates(
     });
     let exclude: Vec<_> = config.exclude.iter().map(|p| Pattern::new(p)).collect();
     let mut paths = Vec::new();
+    let mut deployments = Vec::new();
     for entry in walker.build() {
         let entry = entry.map_err(|e| e.to_string())?;
         if !entry.file_type().is_some_and(|t| t.is_file()) {
             continue;
         }
-        if crate::lang::from_path(entry.path()).is_none()
+        let deployment = matches!(
+            entry.file_name().to_str(),
+            Some("wrangler.jsonc" | "wrangler.json" | "wrangler.toml")
+        );
+        if !deployment
+            && crate::lang::from_path(entry.path()).is_none()
+            && !crate::component::is_content(entry.path(), config)
             && !entry
                 .path()
                 .extension()
@@ -475,10 +574,56 @@ pub(crate) fn collect_candidates(
         if exclude.iter().any(|p| p.matches(&path)) {
             continue;
         }
-        paths.push(entry.path().to_path_buf());
+        if deployment {
+            deployments.push(entry.into_path());
+        } else {
+            paths.push(entry.into_path());
+        }
     }
     paths.sort();
-    Ok(paths)
+    deployments.sort();
+    Ok((paths, deployments))
+}
+
+/// Records what a Wrangler configuration runs on the packages that contain it.
+fn add_wrangler_config(
+    root: &Path,
+    path: &Path,
+    manifests: &mut [&mut PackageManifest],
+) -> Result<(), String> {
+    let value = if path.extension().is_some_and(|e| e == "toml") {
+        let text = fs::read_to_string(path).map_err(|e| format!("{}: {e}", path.display()))?;
+        toml::from_str(&text).map_err(|e| format!("{}: {e}", path.display()))?
+    } else {
+        read_jsonc(path)?
+    };
+    let dir = path.parent().unwrap_or(root);
+    let mut entries = Vec::new();
+    let mut packages = vec!["wrangler".to_string()];
+    let environments = value.get("env").and_then(Value::as_object);
+    for main in std::iter::once(&value)
+        .chain(environments.into_iter().flat_map(|m| m.values()))
+        .filter_map(|config| config.get("main").and_then(Value::as_str))
+    {
+        let main = main.trim_start_matches("./");
+        if let Ok(file) = fs::canonicalize(dir.join(main)) {
+            entries.push(relative_display(root, &file));
+        } else {
+            // An adapter can supply the worker from its package.
+            packages.push(crate::resolve::package_name(main));
+        }
+    }
+    for manifest in manifests.iter_mut().filter(|m| {
+        m.path
+            .parent()
+            .is_some_and(|parent| dir.starts_with(parent))
+    }) {
+        manifest.platform_entries.extend(entries.iter().cloned());
+        manifest
+            .configured_packages
+            .extend(packages.iter().cloned());
+    }
+    Ok(())
 }
 fn load_config(
     root: &Path,
@@ -767,6 +912,7 @@ struct TsSettings {
     aliases: BTreeMap<String, Vec<String>>,
     source_dir: String,
     output_dir: Option<String>,
+    no_dom: bool,
 }
 fn ts_settings(root: &Path) -> Result<TsSettings, String> {
     fn load(path: &Path, seen: &mut HashSet<PathBuf>) -> Result<Value, String> {
@@ -794,7 +940,7 @@ fn ts_settings(root: &Path) -> Result<TsSettings, String> {
                     .ancestors()
                     .map(|p| p.join("node_modules").join(&entry))
                     .find(|p| p.exists() || p.with_extension("json").exists())
-                    .unwrap_or_else(|| parent.join(entry))
+                    .unwrap_or_else(|| parent.join(&entry))
             };
             let base = if base.is_dir() {
                 base.join("tsconfig.json")
@@ -803,6 +949,13 @@ fn ts_settings(root: &Path) -> Result<TsSettings, String> {
             } else {
                 base
             };
+            // Frameworks generate this file on first run, and their presets hold no paths.
+            let generated = [".svelte-kit/", ".nuxt/", ".astro/", "astro/tsconfigs/"]
+                .iter()
+                .any(|p| entry.trim_start_matches("./").starts_with(p));
+            if generated && !base.exists() {
+                continue;
+            }
             merge_json(&mut inherited, load(&base, seen)?);
         }
         if let Some(options) = value
@@ -883,11 +1036,90 @@ fn ts_settings(root: &Path) -> Result<TsSettings, String> {
         .and_then(|v| v.get("outDir"))
         .and_then(Value::as_str)
         .map(relative);
+    let no_dom = compiler
+        .and_then(|v| v.get("lib"))
+        .and_then(Value::as_array)
+        .is_some_and(|libraries| {
+            !libraries.iter().filter_map(Value::as_str).any(|name| {
+                let name = name.to_ascii_lowercase();
+                name.starts_with("dom") || name.starts_with("webworker")
+            })
+        });
     Ok(TsSettings {
         aliases,
         source_dir: source,
         output_dir: out,
+        no_dom,
     })
+}
+
+/// Packages that the tsconfig files in a directory name.
+fn tsconfig_packages(root: &Path) -> Vec<String> {
+    let mut names = Vec::new();
+    for path in fs::read_dir(root)
+        .into_iter()
+        .flatten()
+        .filter_map(Result::ok)
+        .map(|entry| entry.path())
+        .filter(|path| {
+            path.file_name()
+                .and_then(|name| name.to_str())
+                .is_some_and(|name| name.starts_with("tsconfig") && name.ends_with(".json"))
+        })
+    {
+        let Ok(value) = read_jsonc(&path) else {
+            continue;
+        };
+        if let Some(extends) = value.get("extends") {
+            collect_strings(extends, &mut names, false);
+        }
+        let Some(options) = value.get("compilerOptions") else {
+            continue;
+        };
+        for key in ["types", "jsxImportSource"] {
+            if let Some(value) = options.get(key) {
+                collect_strings(value, &mut names, false);
+            }
+        }
+        let plugins = options.get("plugins").and_then(Value::as_array);
+        names.extend(
+            plugins
+                .into_iter()
+                .flatten()
+                .filter_map(|plugin| plugin.get("name").and_then(Value::as_str))
+                .map(str::to_string),
+        );
+    }
+    names
+        .iter()
+        .filter(|name| !name.starts_with('.'))
+        .map(|name| crate::resolve::package_name(name))
+        .collect()
+}
+
+/// Import aliases that a framework sets up without tsconfig naming them.
+fn framework_aliases(dependencies: &[Dependency], aliases: &mut BTreeMap<String, Vec<String>>) {
+    let has = |name: &str| dependencies.iter().any(|d| d.name == name);
+    let mut add = |pattern: &str, targets: &[&str]| {
+        aliases
+            .entry(pattern.into())
+            .or_insert_with(|| targets.iter().map(|t| t.to_string()).collect());
+    };
+    if has("@sveltejs/kit") {
+        add("$lib", &["src/lib"]);
+        add("$lib/*", &["src/lib/*"]);
+    }
+    if has("nuxt") {
+        for pattern in ["~/*", "@/*"] {
+            add(pattern, &["*", "app/*", "src/*"]);
+        }
+        for pattern in ["~~/*", "@@/*"] {
+            add(pattern, &["*"]);
+        }
+        add("#shared/*", &["shared/*"]);
+    } else if has("vue") {
+        add("@/*", &["src/*"]);
+    }
 }
 fn merge_json(target: &mut Value, value: Value) {
     if let (Some(a), Some(b)) = (target.as_object_mut(), value.as_object()) {
@@ -981,6 +1213,14 @@ fn load_package_manifest(root: &Path) -> Option<PackageManifest> {
             entries.push(value.to_string());
         }
     }
+    for key in ["svelte", "types", "typings"] {
+        // Type declarations are usually build output, which is not scanned.
+        if let Some(value) = value.get(key).and_then(Value::as_str)
+            && root.join(value).is_file()
+        {
+            entries.push(value.to_string());
+        }
+    }
     if let Some(bin) = value.get("bin") {
         collect_strings(bin, &mut entries, false);
     }
@@ -1044,10 +1284,29 @@ fn load_package_manifest(root: &Path) -> Option<PackageManifest> {
     }
 
     let TsSettings {
-        aliases,
+        mut aliases,
         source_dir,
         output_dir,
+        no_dom,
     } = ts_settings(root).ok()?;
+    framework_aliases(&dependencies, &mut aliases);
+    let mut configured_packages = tsconfig_packages(root);
+    if value
+        .get("scripts")
+        .and_then(Value::as_object)
+        .is_some_and(|scripts| {
+            scripts
+                .values()
+                .filter_map(Value::as_str)
+                .any(|script| script.contains("astro check"))
+        })
+    {
+        configured_packages.push("@astrojs/check".into());
+    }
+    if dependencies.iter().any(|d| d.name == "astro") {
+        // Astro's image service loads this by name.
+        configured_packages.push("sharp".into());
+    }
     let entries = entries
         .into_iter()
         .map(|entry| map_source_entry(&entry, &source_dir, output_dir.as_deref()))
@@ -1073,6 +1332,8 @@ fn load_package_manifest(root: &Path) -> Option<PackageManifest> {
         optional_peers,
         binaries,
         binary_lines,
+        configured_packages,
+        no_dom,
         catalog_path,
         catalog_entries,
         catalog_references,
@@ -1408,16 +1669,18 @@ fn load_lua_manifest(root: &Path) -> Option<PackageManifest> {
 }
 
 fn script_binaries(script: &str) -> Vec<String> {
-    let ignored = [
-        "cd", "command", "echo", "env", "exec", "export", "false", "node", "npm", "npx", "pnpm",
-        "printf", "pwd", "true", "yarn",
-    ];
     script
         .split(['&', '|', ';'])
         .flat_map(|command| {
-            let mut words = command.split_whitespace();
+            let mut words = command.split_whitespace().skip_while(|word| {
+                word.split_once('=').is_some_and(|(name, _)| {
+                    !name.is_empty() && name.chars().all(|c| c.is_ascii_alphanumeric() || c == '_')
+                })
+            });
             let first = words.next().unwrap_or("").trim_start_matches("./");
-            if first.is_empty() || ignored.contains(&first) {
+            // A path names a file, not a binary that a package provides.
+            let first = first.strip_prefix("node_modules/.bin/").unwrap_or(first);
+            if first.is_empty() || first.contains('/') {
                 return Vec::new();
             }
             let mut binaries = vec![first.to_string()];
@@ -1515,6 +1778,8 @@ fn conventional_entry(
                         | "main.ts"
                         | "src/main.ts"
                         | "src/main.tsx"
+                        | "src/main.js"
+                        | "src/main.jsx"
                 ) =>
         {
             Some("conventional package entry")

@@ -194,6 +194,12 @@ pub struct PackageManifest {
     pub binaries: Vec<String>,
     /// The script line that first invokes each of `binaries`.
     pub binary_lines: BTreeMap<String, u32>,
+    /// Files a deployment platform runs, relative to the project root.
+    pub platform_entries: Vec<String>,
+    /// Packages that configuration files name or imply.
+    pub configured_packages: Vec<String>,
+    /// Whether tsconfig leaves out the DOM, so that Node supplies globals such as `console`.
+    pub no_dom: bool,
     pub catalog_path: Option<PathBuf>,
     pub catalog_entries: Vec<CatalogEntry>,
     pub catalog_references: Vec<CatalogReference>,

@@ -6,6 +6,8 @@ pub fn from_path(path: &Path) -> Option<Language> {
     let ext = path.extension()?.to_str()?.to_ascii_lowercase();
     match ext.as_str() {
         "ts" | "mts" | "cts" | "js" | "mjs" | "cjs" => Some(Language::TypeScript),
+        // Components hold scripts, which `component` extracts.
+        "astro" | "vue" | "svelte" => Some(Language::TypeScript),
         "tsx" | "jsx" => Some(Language::Tsx),
         "go" => Some(Language::Go),
         "rs" => Some(Language::Rust),
@@ -34,6 +36,10 @@ mod tests {
     fn maps_supported_extensions() {
         assert_eq!(from_path(Path::new("src/a.ts")), Some(Language::TypeScript));
         assert_eq!(from_path(Path::new("src/a.tsx")), Some(Language::Tsx));
+        assert_eq!(
+            from_path(Path::new("src/A.vue")),
+            Some(Language::TypeScript)
+        );
         assert_eq!(from_path(Path::new("main.go")), Some(Language::Go));
         assert_eq!(from_path(Path::new("lib.rs")), Some(Language::Rust));
         assert_eq!(from_path(Path::new("init.lua")), Some(Language::Lua));

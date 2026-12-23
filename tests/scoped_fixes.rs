@@ -164,6 +164,10 @@ fn a_computed_import_blocks_dependencies_of_code_only_it_could_load() {
     for (name, content) in [
         ("packages/b/src/plugin.ts", "import 'b-old';"),
         ("packages/b/src/View.vue", "<script>import 'b-old'</script>"),
+        (
+            "packages/b/src/View.marko",
+            "<script>import 'b-old'</script>",
+        ),
     ] {
         let f = workspace(&[
             ("packages/a/src/index.ts", "import(process.argv[2]);"),
@@ -189,8 +193,8 @@ fn a_computed_import_in_a_tool_run_by_the_root_blocks_everything() {
 #[test]
 fn an_import_of_unscanned_code_could_lead_anywhere() {
     for (import, name) in [
-        ("./View.vue", "packages/a/src/View.vue"),
-        ("./View", "packages/a/src/View.vue"),
+        ("./View.marko", "packages/a/src/View.marko"),
+        ("./View", "packages/a/src/View.marko"),
         ("./skip/hidden", "packages/a/src/skip/hidden.ts"),
     ] {
         let f = workspace(&[
@@ -340,4 +344,69 @@ fn complete_analysis_reports_nothing_skipped() {
     let (report, changed) = fix(&f, &[]);
     assert!(report.get("skipped_fixes").is_none());
     assert_eq!(changed.len(), 7);
+}
+
+#[test]
+fn prose_does_not_count_as_code_that_could_be_loaded() {
+    let f = workspace(&[
+        ("packages/a/src/index.ts", "import(process.argv[2]);"),
+        ("packages/b/README.md", "Install `b-old` and run it."),
+    ]);
+    let (_, changed) = fix(&f, &[]);
+    assert_eq!(changed, ["packages/b/package.json"]);
+}
+
+#[test]
+fn fixable_agrees_with_what_a_partial_fix_changes() {
+    let files: &[(&str, &str)] = &[
+        ("packages/a/src/index.ts", "import './gone';"),
+        ("packages/b/src/dead.ts", "console.log(1);"),
+    ];
+    let f = workspace(files);
+    let scan = std::process::Command::new(env!("CARGO_BIN_EXE_deadwood"))
+        .arg(f.path())
+        .args(["--max-tokens", "0"])
+        .output()
+        .unwrap();
+    let report: Value = serde_json::from_slice(&scan.stdout).unwrap();
+    let fixable: Vec<_> = report["findings"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|f| f["fixable"] == true)
+        .map(|f| {
+            (
+                f["file"].as_str().unwrap().to_string(),
+                f["fix_requires"][0].as_str().unwrap_or("").to_string(),
+            )
+        })
+        .collect();
+    let remove = "--allow-remove-files";
+    let expected = [
+        ("packages/b/package.json", ""),
+        ("packages/b/src/dead.ts", remove),
+        ("packages/b/src/leaf.ts", ""),
+        ("packages/caller/package.json", ""),
+    ];
+    let mut sorted = fixable;
+    sorted.sort();
+    assert_eq!(
+        sorted,
+        expected.map(|(a, b)| (a.to_string(), b.to_string()))
+    );
+    let (_, mut changed) = fix(&f, &[remove]);
+    changed.sort();
+    assert_eq!(changed, expected.map(|(file, _)| file));
+    assert!(read(&f, "packages/caller/package.json").contains("@x/a"));
+
+    // Only a removal is safe here, so a plain fix is refused but the finding is still fixable.
+    let f = workspace(&[
+        ("packages/a/src/index.ts", "import './gone';"),
+        ("packages/b/package.json", r#"{"name":"@x/b"}"#),
+        ("packages/b/src/leaf.ts", "export const used=1;"),
+        ("packages/b/src/dead.ts", "console.log(1);"),
+    ]);
+    assert_refused(&f, &[]);
+    let (_, changed) = fix(&f, &[remove]);
+    assert_eq!(changed, ["packages/b/src/dead.ts"]);
 }

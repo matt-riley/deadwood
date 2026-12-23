@@ -369,7 +369,7 @@ fn is_system_import(language: crate::model::Language, raw: &str) -> bool {
         ),
         crate::model::Language::Lua => false,
         crate::model::Language::TypeScript | crate::model::Language::Tsx => {
-            is_node_builtin(&resolve::package_name(raw))
+            raw.starts_with("node:") || is_node_builtin(&resolve::package_name(raw))
         }
     }
 }
@@ -645,6 +645,7 @@ fn is_node_builtin(name: &str) -> bool {
     matches!(
         name,
         "assert"
+            | "async_hooks"
             | "buffer"
             | "child_process"
             | "cluster"
@@ -660,6 +661,7 @@ fn is_node_builtin(name: &str) -> bool {
             | "http"
             | "http2"
             | "https"
+            | "inspector"
             | "module"
             | "net"
             | "os"
@@ -686,6 +688,235 @@ fn is_node_builtin(name: &str) -> bool {
             | "zlib"
             | "test"
     )
+}
+
+/// Commands that a shell, the operating system or a language toolchain provides.
+fn is_system_command(name: &str) -> bool {
+    matches!(
+        name,
+        "" | "!"
+            | "."
+            | ":"
+            | "["
+            | "[["
+            | "awk"
+            | "base64"
+            | "basename"
+            | "bash"
+            | "brew"
+            | "bun"
+            | "bunx"
+            | "bundle"
+            | "cargo"
+            | "cat"
+            | "cd"
+            | "chmod"
+            | "chown"
+            | "clang"
+            | "clear"
+            | "cmake"
+            | "cmp"
+            | "command"
+            | "corepack"
+            | "cp"
+            | "curl"
+            | "cut"
+            | "date"
+            | "deno"
+            | "diff"
+            | "dirname"
+            | "do"
+            | "docker"
+            | "docker-compose"
+            | "done"
+            | "du"
+            | "echo"
+            | "else"
+            | "env"
+            | "eval"
+            | "exec"
+            | "exit"
+            | "export"
+            | "false"
+            | "ffmpeg"
+            | "fi"
+            | "find"
+            | "for"
+            | "gcc"
+            | "gh"
+            | "git"
+            | "go"
+            | "grep"
+            | "gunzip"
+            | "gzip"
+            | "head"
+            | "if"
+            | "java"
+            | "kill"
+            | "killall"
+            | "kubectl"
+            | "ln"
+            | "ls"
+            | "lsof"
+            | "make"
+            | "mkdir"
+            | "mktemp"
+            | "mv"
+            | "nohup"
+            | "node"
+            | "npm"
+            | "npx"
+            | "open"
+            | "openssl"
+            | "perl"
+            | "pip"
+            | "pip3"
+            | "pkill"
+            | "pnpm"
+            | "pnpx"
+            | "podman"
+            | "printf"
+            | "ps"
+            | "psql"
+            | "pwd"
+            | "python"
+            | "python3"
+            | "read"
+            | "readlink"
+            | "realpath"
+            | "rm"
+            | "rmdir"
+            | "rsync"
+            | "ruby"
+            | "rustc"
+            | "rustup"
+            | "scp"
+            | "sed"
+            | "set"
+            | "sh"
+            | "shasum"
+            | "sha256sum"
+            | "sleep"
+            | "sort"
+            | "source"
+            | "ssh"
+            | "stat"
+            | "sudo"
+            | "swift"
+            | "tail"
+            | "tar"
+            | "tee"
+            | "terraform"
+            | "test"
+            | "then"
+            | "time"
+            | "timeout"
+            | "touch"
+            | "tr"
+            | "trap"
+            | "true"
+            | "type"
+            | "uname"
+            | "uniq"
+            | "unzip"
+            | "uv"
+            | "uvx"
+            | "wait"
+            | "wc"
+            | "wget"
+            | "which"
+            | "while"
+            | "xargs"
+            | "xcodebuild"
+            | "xcrun"
+            | "yarn"
+            | "zip"
+            | "zsh"
+    )
+}
+
+/// The package that a `@types` package describes.
+fn typed_package(name: &str) -> Option<String> {
+    let name = name.strip_prefix("@types/")?;
+    Some(match name.split_once("__") {
+        Some((scope, name)) => format!("@{scope}/{name}"),
+        None => name.into(),
+    })
+}
+
+/// Whether source refers to globals that a `@types` package declares, which no import shows.
+fn uses_global_types(
+    file: &crate::model::FileRecord,
+    manifest: &crate::model::PackageManifest,
+    package: &str,
+) -> bool {
+    if !file.language.is_typescript() {
+        return false;
+    }
+    let refers = |names: &[&str]| {
+        file.symbol_references
+            .iter()
+            .any(|name| names.contains(&name.as_str()))
+    };
+    if package == "node" {
+        return file.imports.iter().any(|i| {
+            i.kind == crate::model::ImportKind::Package && is_system_import(file.language, &i.raw)
+        }) || refers(&[
+            "process",
+            "Buffer",
+            "NodeJS",
+            "__dirname",
+            "__filename",
+            "global",
+            "require",
+            "module",
+            "exports",
+            "setImmediate",
+            "clearImmediate",
+        ]) || file.member_references.iter().any(|r| {
+            r.namespace == "import.meta" && matches!(r.member.as_str(), "dirname" | "filename")
+        }) || manifest.no_dom
+            && refers(&[
+                "console",
+                "setTimeout",
+                "setInterval",
+                "clearTimeout",
+                "clearInterval",
+                "queueMicrotask",
+                "structuredClone",
+                "fetch",
+                "performance",
+                "crypto",
+                "URL",
+                "URLSearchParams",
+                "Request",
+                "Response",
+                "Headers",
+                "FormData",
+                "Blob",
+                "Event",
+                "EventTarget",
+                "AbortController",
+                "AbortSignal",
+                "TextEncoder",
+                "TextDecoder",
+                "ReadableStream",
+                "WritableStream",
+                "TransformStream",
+                "WebSocket",
+            ]);
+    }
+    if matches!(package, "mocha" | "jasmine" | "jest") && file.is_test {
+        return true;
+    }
+    if package == "jquery" && refers(&["$", "jQuery"]) {
+        return true;
+    }
+    // `@types/chrome` declares `chrome`, and `@types/google.maps` declares `google`.
+    let global = package.split(['.', '-']).next().unwrap_or(package);
+    file.symbol_references
+        .iter()
+        .any(|name| name.eq_ignore_ascii_case(global))
 }
 
 fn file_findings(project: &Project, graph: &Graph, findings: &mut Vec<Finding>) {
@@ -805,6 +1036,10 @@ fn typescript_findings(
             .any(|(i, n)| *i == index && n == name)
     };
     if entry && !resolve::include_entry_exports(project, index) {
+        return;
+    }
+    // A declaration file describes code that lives elsewhere, not code to remove.
+    if file.display_path.ends_with(".d.ts") {
         return;
     }
     for export in &file.exports {
@@ -1004,20 +1239,27 @@ fn dependency_findings(project: &Project, graph: &Graph, findings: &mut Vec<Find
             {
                 continue;
             }
-            let source_use = graph.package_uses.iter().any(|usage| {
-                owner_matches(usage.file)
-                    && dependency_matches(
-                        project,
-                        manifest,
-                        usage.file,
-                        &dependency.name,
-                        &usage.raw,
-                    )
-            });
-            let script_use = manifest
-                .binaries
-                .iter()
-                .any(|bin| binary_provider(manifest, bin).as_deref() == Some(&dependency.name));
+            let source_use = |name: &str| {
+                graph.package_uses.iter().any(|usage| {
+                    owner_matches(usage.file)
+                        && dependency_matches(project, manifest, usage.file, name, &usage.raw)
+                })
+            };
+            let script_use = |name: &str| {
+                manifest
+                    .binaries
+                    .iter()
+                    .any(|bin| binary_provider(manifest, bin).as_deref() == Some(name))
+            };
+            let types_use = manifest.kind == ManifestKind::Npm
+                && typed_package(&dependency.name).is_some_and(|name| {
+                    source_use(&name)
+                        || script_use(&name)
+                        || manifest.configured_packages.contains(&name)
+                        || project.files.iter().enumerate().any(|(i, file)| {
+                            owner_matches(i) && uses_global_types(file, manifest, &name)
+                        })
+                });
             let tool_use = manifest.kind == ManifestKind::Npm
                 && project.files.iter().enumerate().any(|(i, f)| {
                     let path = f
@@ -1035,7 +1277,12 @@ fn dependency_findings(project: &Project, graph: &Graph, findings: &mut Vec<Find
                                 )
                             || crate::discover::plugin_entry(&dependency.name, &path))
                 });
-            if source_use || script_use || tool_use {
+            if source_use(&dependency.name)
+                || script_use(&dependency.name)
+                || manifest.configured_packages.contains(&dependency.name)
+                || types_use
+                || tool_use
+            {
                 continue;
             }
             findings.push(finding(
@@ -1054,7 +1301,7 @@ fn dependency_findings(project: &Project, graph: &Graph, findings: &mut Vec<Find
         }
         if manifest.kind == ManifestKind::Npm {
             for binary in &manifest.binaries {
-                if binary_provider(manifest, binary).is_none() {
+                if !is_system_command(binary) && binary_provider(manifest, binary).is_none() {
                     findings.push(finding(
                         "unlisted_binary",
                         &display_path(project, &manifest.path),
@@ -1110,6 +1357,12 @@ fn unlisted_findings(project: &Project, graph: &Graph, findings: &mut Vec<Findin
         {
             continue;
         }
+        let types_only = file.language.is_typescript()
+            && file
+                .imports
+                .iter()
+                .filter(|i| i.raw == usage.raw)
+                .all(|i| i.type_only);
         let declared = project
             .manifests()
             .filter(|m| {
@@ -1123,7 +1376,8 @@ fn unlisted_findings(project: &Project, graph: &Graph, findings: &mut Vec<Findin
             .any(|manifest| {
                 manifest.dependencies.iter().any(|d| {
                     (!project.config.production || d.kind != "development")
-                        && dependency_matches(project, manifest, usage.file, &d.name, &usage.raw)
+                        && (dependency_matches(project, manifest, usage.file, &d.name, &usage.raw)
+                            || types_only && typed_package(&d.name).as_ref() == Some(&usage.name))
                 })
             });
         if !declared && unlisted.insert((usage.file, usage.name.clone())) {

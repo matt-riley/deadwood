@@ -163,7 +163,7 @@ verdict to code scanning; incomplete analysis still fails the job.
 
 | Language | Discovery and resolution |
 |---|---|
-| TypeScript/JavaScript | ESM/CommonJS, destructured bindings, barrels, namespace imports, aliases, JSONC/inherited tsconfig paths, source-first build outputs, workspace packages and conditional/wildcard package imports/exports |
+| TypeScript/JavaScript | Astro, Vue and Svelte component scripts, ESM/CommonJS, destructured bindings, barrels, namespace imports, aliases, JSONC/inherited tsconfig paths, source-first build outputs, workspace packages and conditional/wildcard package imports/exports |
 | Go | go.mod/go.work, local replace directives within the scanned tree, complete package siblings, initializers, build tags and OS/architecture filename suffixes |
 | Rust | Cargo workspace members and custom targets, build dependencies, nested modules, path attributes, grouped/aliased uses, self/super/crate paths, public library boundaries, static cfg and default/selected features |
 | Lua | require/dofile/loadfile, returned module tables, configurable package paths and rock-to-module providers, Neovim/LÖVE entry conventions |
@@ -180,8 +180,24 @@ diagnostics instead of unsafe deletion candidates. A dynamic import with a
 literal path keeps the target's exports because consumers can access the
 whole namespace. Named re-exports keep the source binding they require.
 Imported non-source files (CSS, JSON, `?raw`/`?url` assets) resolve when they
-exist, and packages loaded by an imported stylesheet count as used. Components
-without a configured compiler stay unresolved because they can hide imports.
+exist, and packages loaded by an imported stylesheet count as used.
+
+`.astro`, `.vue` and `.svelte` files need no compiler. Deadwood reads their
+frontmatter, `<script>` blocks, `<script src>` and stylesheet imports, and counts
+names used in the markup as uses. A component that nothing imports is reported as
+an unused file, but names inside a component are never reported or edited.
+Markdown and MDX pages count as uses of the components they import when Astro,
+VitePress or an MDX package is a dependency. A configured compiler for an
+extension replaces this. MDX elsewhere, Marko and CoffeeScript files stay
+unresolved because they can hide imports.
+
+`cloudflare:*`, `bun:*` and `virtual:*` modules are provided by the platform, as are
+`astro:*`, SvelteKit's `$app`/`$env` and Nuxt's `#imports`/`#app` when that
+framework is a dependency. `$lib`, and `~`/`@` in Nuxt and `@` in Vue, resolve to
+source without a tsconfig alias. An `@types` package counts as used with the
+package it describes, when tsconfig names it, or when its globals appear in source.
+Standard system commands in scripts are not unlisted binaries.
+
 Declarations in generated Go files, Go test harnesses, exported receiver methods, Rust trait implementations/tests and LÖVE callbacks are conservatively
 preserved. So are Rust items exported by attributes such as `#[no_mangle]`,
 `#[wasm_bindgen]`, `#[napi]` and `#[pyfunction]`.
@@ -197,7 +213,10 @@ Paths into another workspace crate are followed to its library, including throug
 `[lib] name`, renamed dependencies and `pub extern crate` or `pub use` re-exports.
 
 Built-in entry adapters cover Next, Remix/React Router, Astro, SvelteKit, Nuxt,
-Storybook and common test/config files. They activate from package dependencies;
+Storybook, common Vue routing and auto-import plugins, and common test/config
+files. Wrangler configuration files supply their `main` entries, including those of
+each environment. Source files named in a `*.config.*` file, and ambient `.d.ts`
+files, count as used. Framework adapters activate from package dependencies;
 `plugins = ["neovim", "love"]` enables Lua conventions explicitly. Adapters
 are package-relative, and runtime framework entries remain active in production.
 
@@ -357,7 +376,7 @@ bindings and a shared declaration/reference graph:
 ```console
 deadwood . --semantic-go --go-downloads
 deadwood . --semantic-go
-deadwood . --semantic-go --go-tags integration --go-target linux/amd64 --production
+deadwood . --semantic-go --go-tags integration --target linux/amd64 --production
 ```
 
 Requires Go **1.26+**. The Rust binary embeds the small Go adapter and pinned
@@ -472,8 +491,9 @@ covers. This is **not a claim of complete Knip ecosystem parity**:
 - The full Knip plugin/configuration-extractor catalog is not ported. Built-in
   adapters discover conventional entries, not every framework configuration
   string. Use explicit entries/paths/ignores or trusted compilers for the rest.
-- Non-source component formats require a compiler; there are no bundled Vue,
-  Svelte or Astro component compilers.
+- Vue, Svelte and Astro scripts are read, not compiled: names in markup are matched
+  as text, so an unused import in a component is not detected. Other component
+  formats require a compiler.
 - Parser-only native usage is conservative static analysis. Opt-in Go semantics
   adds compiler binding/type checking, but not full flow/reflection analysis.
   Rust macro expansion and full Cargo feature/target unification remain out of

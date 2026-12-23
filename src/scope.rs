@@ -10,7 +10,8 @@ use std::{
     path::{Component, Path, PathBuf},
 };
 
-/// Code that can import modules but is not scanned without a compiler.
+/// Code that can import modules but is not always scanned. Vue, Svelte and Astro components are
+/// scanned, so they only matter here when they are excluded.
 const COMPONENTS: &[&str] = &["vue", "svelte", "astro", "mdx", "marko", "coffee"];
 
 /// The packages where hidden code could contradict findings, and why.
@@ -438,8 +439,13 @@ fn settled(project: &Project, graph: &Graph, package: &Path) -> bool {
     for extension in COMPONENTS {
         config.compilers.entry((*extension).into()).or_default();
     }
-    discover::collect_candidates(package, &project.root, &config)
-        .is_ok_and(|files| files.iter().all(|f| used.contains(f)))
+    discover::collect_candidates(package, &project.root, &config).is_ok_and(|(files, _)| {
+        files.iter().all(|f| {
+            // Markdown that no framework renders is not code.
+            let prose = f.extension().is_some_and(|e| e == "md");
+            used.contains(f) || prose && project.file_at(f).is_none()
+        })
+    })
 }
 
 /// Uses of `name` in `text` as a whole identifier: the text after each.

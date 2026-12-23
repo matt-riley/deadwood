@@ -16,13 +16,20 @@ pub fn parse_with(
     original: &str,
     config: &crate::model::Config,
 ) -> FileRecord {
-    let processed = if lang::from_path(Path::new(&display_path)) == Some(Language::Rust) {
+    let mut component = crate::component::extract(&display_path, original);
+    let language = component
+        .as_ref()
+        .map(|component| component.language)
+        .or_else(|| lang::from_path(Path::new(&display_path)))
+        .expect("parse called for source path");
+    let processed = if let Some(component) = &mut component {
+        std::mem::take(&mut component.script)
+    } else if language == Language::Rust {
         crate::conditions::rust_source(original, config)
     } else {
         original.to_string()
     };
     let source = processed.as_str();
-    let language = lang::from_path(Path::new(&display_path)).expect("parse called for source path");
     let mut parser = Parser::new();
     parser
         .set_language(&lang::grammar(language))
@@ -101,6 +108,14 @@ pub fn parse_with(
         &mut imports,
         &mut dynamic_references,
     );
+    if language.is_typescript()
+        && path
+            .file_name()
+            .and_then(|name| name.to_str())
+            .is_some_and(|name| name.contains(".config."))
+    {
+        imports.extend(configured_files(tree.root_node(), source.as_bytes()));
+    }
     for symbol in &mut symbols {
         symbol.public |= match language {
             Language::Go => symbol.name.chars().next().is_some_and(char::is_uppercase),
@@ -116,7 +131,7 @@ pub fn parse_with(
         filter_rust_scoped_imports(&mut imports, source);
     }
 
-    FileRecord {
+    let mut record = FileRecord {
         suppressions,
         dynamic_references,
         class_members,
@@ -138,7 +153,81 @@ pub fn parse_with(
         has_main,
         parse_error: tree.root_node().has_error(),
         is_test: is_test_path(&display_path),
+    };
+    if let Some(component) = component {
+        component.complete(&mut record);
     }
+    record
+}
+
+/// Reads `deadwood-ignore` directives from a comment that starts on line `first`.
+pub(crate) fn read_suppressions(
+    comment: &str,
+    first: u32,
+    suppressions: &mut Vec<(u32, Option<String>)>,
+) {
+    for (row, line) in (first..).zip(comment.lines()) {
+        let line = line.trim().trim_start_matches(['*', '/', '-']).trim_start();
+        let Some(rest) = line.strip_prefix("deadwood-ignore") else {
+            continue;
+        };
+        let rest = rest.trim();
+        if rest.is_empty() {
+            suppressions.push((row, None));
+        } else if let Some(kinds) = rest.strip_prefix(':') {
+            for kind in kinds.split(',') {
+                suppressions.push((row, Some(kind.trim().to_owned())));
+            }
+        }
+    }
+}
+
+/// Source files that a tool's configuration names in a string, such as a component override.
+fn configured_files(root: Node<'_>, source: &[u8]) -> Vec<Import> {
+    descendants(root, "string")
+        .into_iter()
+        .filter_map(|node| {
+            let raw = string_literal(node, source)?;
+            let file = raw.contains('/')
+                && !raw.contains(['*', '{', ':'])
+                && !raw.starts_with('/')
+                && (lang::from_path(Path::new(&raw)).is_some_and(Language::is_typescript)
+                    || raw.ends_with(".css"));
+            file.then(|| Import {
+                public: false,
+                type_only: true,
+                inferred: true,
+                nested: false,
+                raw,
+                alias: None,
+                line: node.start_position().row as u32 + 1,
+                kind: ImportKind::Resource,
+            })
+        })
+        .collect()
+}
+
+/// `/// <reference types="x" />` and `/// <reference path="./x" />`.
+fn reference_directive(comment: &str, line: u32) -> Option<Import> {
+    let directive = comment.strip_prefix("///")?.trim_start();
+    let directive = directive.strip_prefix("<reference")?.trim_start();
+    let (key, rest) = directive.split_once('=')?;
+    let raw = rest.trim_start().split(['"', '\'']).nth(1)?;
+    let kind = match key.trim() {
+        "types" if !is_relative(raw) => ImportKind::Package,
+        "types" | "path" => ImportKind::Resource,
+        _ => return None,
+    };
+    Some(Import {
+        public: false,
+        type_only: true,
+        inferred: true,
+        nested: false,
+        raw: raw.into(),
+        alias: None,
+        line,
+        kind,
+    })
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -168,20 +257,10 @@ fn walk(
             .and_then(|s| s.strip_suffix("*/"))
             .or_else(|| raw.strip_prefix("//"))
             .unwrap_or(raw);
-        for (offset, line) in body.lines().enumerate() {
-            let line = line.trim().trim_start_matches(['*', '/', '-']).trim_start();
-            let Some(rest) = line.strip_prefix("deadwood-ignore") else {
-                continue;
-            };
-            let row = (comment.start_position().row + offset + 1) as u32;
-            let rest = rest.trim();
-            if rest.is_empty() {
-                suppressions.push((row, None));
-            } else if let Some(kinds) = rest.strip_prefix(':') {
-                for kind in kinds.split(',') {
-                    suppressions.push((row, Some(kind.trim().to_owned())));
-                }
-            }
+        let row = comment.start_position().row as u32 + 1;
+        read_suppressions(body, row, suppressions);
+        if language.is_typescript() {
+            imports.extend(reference_directive(raw, row));
         }
         return;
     }

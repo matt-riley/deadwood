@@ -1,5 +1,6 @@
 pub mod baseline;
 pub mod cache;
+mod component;
 pub mod conditions;
 pub mod discover;
 pub mod explain;

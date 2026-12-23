@@ -192,7 +192,19 @@ pub fn github(report: &Report) -> String {
             .replace('\r', "%0D")
             .replace('\n', "%0A")
     };
-    report
+    // Without these, an incomplete scan fails a job without saying why. They come first
+    // because GitHub limits how many annotations it shows. Unresolved imports are findings.
+    let problems = report
+        .diagnostics
+        .iter()
+        .filter(|d| !report.complete && d.kind != "unresolved_reference")
+        .map(|d| {
+            format!(
+                "::error title=deadwood analysis is incomplete::{}\n",
+                escape(&format!("{}: {}", d.kind, d.message))
+            )
+        });
+    let findings = report
         .findings
         .iter()
         .map(|f| {
@@ -211,10 +223,10 @@ pub fn github(report: &Report) -> String {
         })
         .chain(
             report::filter_notes(report)
-                .iter()
-                .map(|note| format!("::notice title=deadwood::{}\n", escape(note))),
-        )
-        .collect()
+                .into_iter()
+                .map(|note| format!("::notice title=deadwood::{}\n", escape(&note))),
+        );
+    problems.chain(findings).collect()
 }
 pub fn markdown(report: &Report) -> String {
     let escape = |s: &str| s.replace('|', "\\|").replace('\n', " ");

@@ -190,7 +190,7 @@ fn typescript_assets_on_disk_resolve_and_missing_ones_do_not() {
         ),
         (
             "src/index.ts",
-            "import './a.css'; import data from './data.json'; import text from './page.astro?raw'; import src from './leaf?raw';\nimport { tool } from './tool.generated'; import './gone.css'; import View from './view.vue'; console.log(data, text, src, tool, View);",
+            "import './a.css'; import data from './data.json'; import text from './page.astro?raw'; import src from './leaf?raw';\nimport { tool } from './tool.generated'; import './gone.css'; import View from './view.marko'; console.log(data, text, src, tool, View);",
         ),
         (
             "src/a.css",
@@ -199,7 +199,7 @@ fn typescript_assets_on_disk_resolve_and_missing_ones_do_not() {
         ("src/b.css", "@import 'a.css';\n@plugin \"theme\";"),
         ("src/data.json", "{}"),
         ("src/page.astro", ""),
-        ("src/view.vue", "<script>import './hidden'</script>"),
+        ("src/view.marko", "<script>import './hidden'</script>"),
         ("src/leaf.ts", "console.log(1);"),
         ("src/tool.generated.ts", "export const tool = 1;"),
     ]);
@@ -207,7 +207,7 @@ fn typescript_assets_on_disk_resolve_and_missing_ones_do_not() {
     // A component that no compiler reads can hide imports, so it must keep blocking fixes.
     assert_eq!(
         kinds(&r, "unresolved"),
-        ["./gone.css", "./view.vue"],
+        ["./gone.css", "./view.marko"],
         "{:?}",
         r.findings
     );

@@ -357,6 +357,9 @@ fn file_candidates(base: &Path, extensions: &[&str]) -> Vec<PathBuf> {
     }
     candidates
 }
+const TYPESCRIPT_EXTENSIONS: [&str; 9] =
+    ["ts", "tsx", "mts", "cts", "js", "jsx", "mjs", "cjs", "d.ts"];
+
 fn alias_match(raw: &str, pattern: &str) -> Option<String> {
     if let Some((prefix, suffix)) = pattern.split_once('*') {
         raw.strip_prefix(prefix)?
@@ -527,7 +530,10 @@ fn collect_edges<'a>(
             }
             let asset = (targets.is_empty()
                 && file.language.is_typescript()
-                && (local_ts || import.kind == ImportKind::Module))
+                && (local_ts
+                    || import.kind == ImportKind::Module
+                    // Stylesheets named by markup or configuration.
+                    || import.inferred && import.kind == ImportKind::Resource))
                 .then(|| asset_file(project, source, &import.raw))
                 .flatten();
             if let Some(path) = &asset {
@@ -543,6 +549,19 @@ fn collect_edges<'a>(
                         inferred: true,
                     });
                 }
+            }
+            if file.language.is_typescript()
+                && let Some(provider) = platform_module(project, source, &import.raw)
+            {
+                package_uses.extend(provider.iter().map(|name| PackageUse {
+                    file: source,
+                    line: import.line,
+                    name: (*name).into(),
+                    raw: (*name).into(),
+                    resolved: false,
+                    inferred: true,
+                }));
+                continue;
             }
             let package = !local_ts
                 && matches!(import.kind, ImportKind::Package | ImportKind::RustUse)
@@ -564,6 +583,17 @@ fn collect_edges<'a>(
                         || file.language == Language::Rust && rust_local_name(file, import),
                 });
             }
+            if local_ts && import.kind == ImportKind::Package && !import.raw.starts_with('#') {
+                // A dependency on another workspace package, or one that an alias stands for.
+                package_uses.push(PackageUse {
+                    file: source,
+                    line: import.line,
+                    name: package_name(&import.raw),
+                    raw: import.raw.clone(),
+                    resolved: !targets.is_empty(),
+                    inferred: true,
+                });
+            }
             let external_lua = file.language == Language::Lua
                 && lua_provider(project, source, &import.raw).is_some();
             let local_rust = file.language == Language::Rust
@@ -573,6 +603,7 @@ fn collect_edges<'a>(
                 && asset.is_none()
                 && !external_lua
                 && !local_rust
+                && !(import.inferred && file.language.is_typescript())
                 && (local_ts || matches!(import.kind, ImportKind::Module | ImportKind::RustModule))
                 || targets.is_empty()
                     && import.kind == ImportKind::RustUse
@@ -859,7 +890,7 @@ fn typescript_candidates(project: &Project, source: usize, raw: &str, dir: &Path
     if raw.starts_with('.') || Path::new(raw).is_absolute() {
         candidates.extend(file_candidates(
             &file.path.parent().unwrap_or(dir).join(raw),
-            &["ts", "tsx", "mts", "cts", "js", "jsx", "mjs", "cjs"],
+            &TYPESCRIPT_EXTENSIONS,
         ));
     } else {
         let mut aliases = project
@@ -889,7 +920,7 @@ fn typescript_candidates(project: &Project, source: usize, raw: &str, dir: &Path
                 for value in values {
                     candidates.extend(file_candidates(
                         &dir.join(value.replace('*', &capture)),
-                        &["ts", "tsx", "mts", "cts", "js", "jsx", "mjs", "cjs"],
+                        &TYPESCRIPT_EXTENSIONS,
                     ));
                 }
             }
@@ -952,6 +983,48 @@ fn typescript_candidates(project: &Project, source: usize, raw: &str, dir: &Path
     candidates
 }
 
+/// Packages behind a module that a runtime or framework provides, or `None` for other modules.
+fn platform_module(project: &Project, source: usize, raw: &str) -> Option<&'static [&'static str]> {
+    let within = |prefix: &str| {
+        raw.strip_prefix(prefix)
+            .is_some_and(|rest| rest.is_empty() || rest.starts_with('/'))
+    };
+    if raw.starts_with("cloudflare:") {
+        return Some(&["@cloudflare/workers-types", "wrangler"]);
+    }
+    if raw == "bun" || raw.starts_with("bun:") {
+        return Some(&["bun", "@types/bun", "bun-types"]);
+    }
+    // Bundler plugins make these up; no package or file can have such a name.
+    if raw.starts_with("virtual:") {
+        return Some(&[]);
+    }
+    let (framework, uses): (&str, &'static [&'static str]) = if raw.starts_with("astro:") {
+        ("astro", &["astro"])
+    } else if ["$app", "$env", "$service-worker"].into_iter().any(within) {
+        ("@sveltejs/kit", &["@sveltejs/kit"])
+    } else if ["#imports", "#app", "#components", "#build"]
+        .into_iter()
+        .any(within)
+    {
+        ("nuxt", &["nuxt"])
+    } else {
+        return None;
+    };
+    let path = &project.files[source].path;
+    if framework == "astro" && path.extension().is_some_and(|e| e == "astro") {
+        return Some(uses);
+    }
+    project
+        .manifests()
+        .filter(|m| {
+            m.kind == crate::model::ManifestKind::Npm
+                && m.path.parent().is_some_and(|dir| path.starts_with(dir))
+        })
+        .any(|m| m.dependencies.iter().any(|d| d.name == framework))
+        .then_some(uses)
+}
+
 /// An existing file that is imported but is not source deadwood can parse.
 fn asset_file(project: &Project, source: usize, raw: &str) -> Option<PathBuf> {
     let dir = project
@@ -966,9 +1039,10 @@ fn asset_file(project: &Project, source: usize, raw: &str) -> Option<PathBuf> {
         .find(|path| {
             // Unscanned code can hide imports, so it stays unresolved and keeps blocking fixes.
             let code = crate::lang::from_path(path).is_some()
-                || path.extension().and_then(|e| e.to_str()).is_some_and(|e| {
-                    matches!(e, "vue" | "svelte" | "astro" | "mdx" | "marko" | "coffee")
-                });
+                || path
+                    .extension()
+                    .and_then(|e| e.to_str())
+                    .is_some_and(|e| matches!(e, "mdx" | "marko" | "coffee"));
             opaque || !code
         })
 }
@@ -983,6 +1057,21 @@ fn style_packages(path: &Path, seen: &mut HashSet<PathBuf>, packages: &mut Vec<S
         return;
     }
     let source = fs::read_to_string(&path).unwrap_or_default();
+    for target in style_targets(&source) {
+        let local = path.parent().unwrap_or(&path).join(target);
+        for file in style_files(&local) {
+            style_packages(&file, seen, packages);
+        }
+        // An abbreviated name can also be a package, so a local match does not rule it out.
+        if !target.starts_with(['.', '/']) && !target.contains(':') && !local.is_file() {
+            packages.push(target.into());
+        }
+    }
+}
+
+/// What a stylesheet's rules load.
+pub(crate) fn style_targets(source: &str) -> Vec<&str> {
+    let mut found = Vec::new();
     for rule in source.split('@').skip(1) {
         let rule = rule.split([';', '\n']).next().unwrap_or(rule);
         let Some((name, rest)) = rule.split_once(char::is_whitespace) else {
@@ -1004,19 +1093,23 @@ fn style_packages(path: &Path, seen: &mut HashSet<PathBuf>, packages: &mut Vec<S
         }
         for target in targets {
             let target = target.trim().trim_start_matches('~');
-            if target.is_empty() {
-                continue;
-            }
-            let local = path.parent().unwrap_or(&path).join(target);
-            for file in style_files(&local) {
-                style_packages(&file, seen, packages);
-            }
-            // An abbreviated name can also be a package, so a local match does not rule it out.
-            if !target.starts_with(['.', '/']) && !target.contains(':') && !local.is_file() {
-                packages.push(target.into());
+            if !target.is_empty() {
+                found.push(target);
             }
         }
     }
+    // Bundlers also resolve fonts and images inside packages.
+    for rest in source.split("url(").skip(1) {
+        let target = rest.split(')').next().unwrap_or(rest);
+        let target = target
+            .trim()
+            .trim_matches(['"', '\''])
+            .trim_start_matches('~');
+        if target.contains('/') && !target.starts_with(['.', '/', '#']) && !target.contains(':') {
+            found.push(target);
+        }
+    }
+    found
 }
 
 /// Files a stylesheet import can name, including omitted extensions and Sass partials.

@@ -266,7 +266,7 @@ fn guidance(kind: &str) -> Option<(&'static str, &'static str, &'static str, &'s
         ),
         "unresolved" => (
             "An import that leads to no file or package.",
-            "The path was looked up as the language would and nothing was found. Fixes are refused while any remain.",
+            "The path was looked up as the language would and nothing was found. Until it is resolved, fixes are held back in the packages it could affect.",
             "Correct the path, or restore or generate the missing file.",
             "`ignore_unresolved` takes specifiers or globs such as `virtual:*`. `paths`, `lua_paths` and `lua_modules` describe custom lookups, and `compilers` handles other file types.",
         ),
