@@ -165,7 +165,8 @@ pub fn sarif(report: &Report) -> String {
         "ruleId":f.kind,"level":if f.severity=="warn"{"warning"}else{"error"},
         "message":{"text":format!("{}: {}",f.name,f.message)},
         "locations":[{"physicalLocation":{"artifactLocation":{"uri":uri(&f.file),"uriBaseId":"%SRCROOT%"},"region":{"startLine":f.line.max(1)}}}],
-        "properties":{"confidence":f.confidence,"evidence":f.evidence}
+        "partialFingerprints":{"deadwoodId/v1":f.id},
+        "properties":{"confidence":f.confidence,"evidence":f.evidence,"fixable":f.fixable}
     })).collect();
     json!({"$schema":"https://json.schemastore.org/sarif-2.1.0.json","version":"2.1.0","runs":[{
         "tool":{"driver":{"name":"deadwood","version":env!("CARGO_PKG_VERSION"),"rules":rules}},
@@ -276,6 +277,8 @@ pub fn preprocess(
         {
             return Err("invalid preprocessor report schema".into());
         }
+        report::assign_ids(&mut report.findings);
+        report.summary.by_kind = report::count_kinds(&report.findings);
     }
     Ok(report)
 }

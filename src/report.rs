@@ -4,7 +4,7 @@ use crate::model::{
 };
 use crate::{discover::matches_pattern, resolve};
 use serde_json::json;
-use std::collections::HashSet;
+use std::collections::{BTreeMap, HashSet};
 
 pub const ISSUE_TYPES: &[&str] = &[
     "unused_file",
@@ -72,6 +72,7 @@ pub fn build(project: &Project, graph: &Graph) -> Report {
             .then(a.name.cmp(&b.name))
     });
     findings.dedup_by(|a, b| a.kind == b.kind && a.file == b.file && a.name == b.name);
+    assign_ids(&mut findings);
     let complete = graph.semantic.iter().all(|g| g.complete)
         && !diagnostics.iter().any(|d| is_incomplete(&d.kind));
     let scope = if complete && graph.unresolved.is_empty() {
@@ -111,6 +112,7 @@ pub fn build(project: &Project, graph: &Graph) -> Report {
                         && !(project.config.semantic_go && f.language == crate::model::Language::Go)
                 })
                 .count(),
+            by_kind: count_kinds(&findings),
         },
         findings,
         diagnostics,
@@ -147,6 +149,88 @@ fn incomplete_scope(
     }
     crate::scope::Scope::new(project, graph, diagnostics.iter().filter(in_file).count())
 }
+/// Gives findings without an id one that depends only on their kind, file and name. Repeats and
+/// hash collisions are told apart by their order.
+pub fn assign_ids(findings: &mut [Finding]) {
+    let mut taken: HashSet<_> = findings
+        .iter()
+        .filter(|f| !f.id.is_empty())
+        .map(|f| f.id.clone())
+        .collect();
+    for finding in findings.iter_mut().filter(|f| f.id.is_empty()) {
+        let key = format!("{}\0{}\0{}", finding.kind, finding.file, finding.name);
+        let mut id = fnv1a(&key);
+        let mut repeat = 1;
+        while !taken.insert(id.clone()) {
+            repeat += 1;
+            id = fnv1a(&format!("{key}\0{repeat}"));
+        }
+        finding.id = id;
+    }
+}
+/// 64-bit FNV-1a. Saved baselines depend on it, unlike the standard hasher it never changes.
+fn fnv1a(text: &str) -> String {
+    let hash = text.bytes().fold(0xcbf2_9ce4_8422_2325_u64, |hash, byte| {
+        (hash ^ u64::from(byte)).wrapping_mul(0x0100_0000_01b3)
+    });
+    format!("{hash:016x}")
+}
+pub fn count_kinds(findings: &[Finding]) -> BTreeMap<String, usize> {
+    let mut counts = BTreeMap::new();
+    for finding in findings {
+        *counts.entry(finding.kind.clone()).or_default() += 1;
+    }
+    counts
+}
+/// Brings the counts and verdict in line with `findings` after some were filtered out.
+pub fn recount(report: &mut Report) {
+    report.summary.by_kind = count_kinds(&report.findings);
+    let count = |kind: &str| report.summary.by_kind.get(kind).copied().unwrap_or(0);
+    let files = count("unused_file");
+    let dependencies = count("unused_dependency") + count("unused_dev_dependency");
+    report.summary.unused_files = files;
+    report.summary.unused_dependencies = dependencies;
+    report.ok = report.complete && !report.findings.iter().any(|f| f.severity == "error");
+}
+/// Most useful first: broken references, then whole files and dependencies, then smaller cleanups.
+const KIND_RANK: &[&str] = &[
+    "unresolved",
+    "unlisted_dependency",
+    "unlisted_binary",
+    "catalog_reference",
+    "optional_peer_dependency",
+    "unused_file",
+    "unused_dependency",
+    "unused_dev_dependency",
+    "unused_catalog",
+    "unused_export",
+    "unused_type",
+    "unused_symbol",
+    "unused_class_member",
+    "unused_enum_member",
+    "unused_namespace_member",
+    "unused_namespace_export",
+    "unused_namespace_type",
+    "duplicate_export",
+    "cycle",
+];
+fn rank(findings: &mut [Finding]) {
+    findings.sort_by_cached_key(|f| {
+        (
+            f.severity != "error",
+            match f.confidence.as_str() {
+                "high" => 0,
+                "medium" => 1,
+                _ => 2,
+            },
+            !f.fixable,
+            KIND_RANK.iter().position(|kind| *kind == f.kind),
+            f.file.clone(),
+            f.name.clone(),
+            f.line,
+        )
+    });
+}
 pub fn finding(
     kind: &str,
     file: &str,
@@ -157,6 +241,7 @@ pub fn finding(
     evidence: Vec<String>,
 ) -> Finding {
     Finding {
+        id: String::new(),
         kind: kind.into(),
         severity: "error".into(),
         file: file.into(),
@@ -165,6 +250,8 @@ pub fn finding(
         confidence: confidence.into(),
         message: message.into(),
         evidence,
+        fixable: false,
+        fix_requires: Vec::new(),
     }
 }
 fn member_finding(
@@ -423,6 +510,7 @@ pub fn render_json(mut report: Report, max_tokens: usize) -> String {
     }
 
     let budget = max_tokens.saturating_mul(4);
+    let mut ranked = false;
     loop {
         let encoded = serde_json::to_string(&report).expect("report is serializable");
         if max_tokens == 0 || encoded.len() <= budget {
@@ -430,8 +518,19 @@ pub fn render_json(mut report: Report, max_tokens: usize) -> String {
         }
         let excess = encoded.len() - budget;
         if !report.findings.is_empty() {
+            if !ranked {
+                rank(&mut report.findings);
+                ranked = true;
+            }
             let removed = trim(&mut report.findings, excess);
             report.dropped.not_shown = report.dropped.not_shown.saturating_add(removed);
+            report.dropped.by_kind = report.summary.by_kind.clone();
+            for finding in &report.findings {
+                if let Some(count) = report.dropped.by_kind.get_mut(&finding.kind) {
+                    *count = count.saturating_sub(1);
+                }
+            }
+            report.dropped.by_kind.retain(|_, count| *count > 0);
         } else if !report.traces.is_empty() {
             trim(&mut report.traces, excess);
         } else if !report.diagnostics.is_empty() {
@@ -439,18 +538,24 @@ pub fn render_json(mut report: Report, max_tokens: usize) -> String {
         } else if !report.skipped_fixes.is_empty() {
             trim(&mut report.skipped_fixes, excess);
         } else {
-            let minimal = json!({
-                "v": report.v,
-                "ok": report.ok,
-                "complete": report.complete,
-                "dropped": report.dropped
-            })
-            .to_string();
-            return if minimal.len() <= budget {
-                minimal
-            } else {
-                "{}".into()
+            // Every finding was dropped, so the kinds are only repeated if they fit.
+            let minimal = |dropped: &Dropped| {
+                json!({
+                    "v": report.v,
+                    "ok": report.ok,
+                    "complete": report.complete,
+                    "dropped": dropped
+                })
+                .to_string()
             };
+            let bare = Dropped {
+                not_shown: report.dropped.not_shown,
+                by_kind: BTreeMap::new(),
+            };
+            return [minimal(&report.dropped), minimal(&bare)]
+                .into_iter()
+                .find(|text| text.len() <= budget)
+                .unwrap_or_else(|| "{}".into());
         }
     }
 }
@@ -610,6 +715,9 @@ fn duplicate_findings(project: &Project, _graph: &Graph, findings: &mut Vec<Find
         for names in aliases.into_values() {
             if names.len() > 1 {
                 findings.push(Finding {
+                    id: String::new(),
+                    fixable: false,
+                    fix_requires: Vec::new(),
                     severity: "error".to_string(),
                     kind: "duplicate_export".to_string(),
                     file: file.display_path.clone(),
@@ -1121,6 +1229,7 @@ mod tests {
                 unused_dependencies: 0,
                 unresolved: 0,
                 parse_errors: 0,
+                by_kind: Default::default(),
             },
             findings: vec![],
             diagnostics: vec![],

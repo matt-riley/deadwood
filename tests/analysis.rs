@@ -130,6 +130,9 @@ fn json_budget_keeps_the_longest_fitting_prefix_and_counts_omissions() {
         let mut expected = report.clone();
         expected.findings.truncate(keep);
         expected.dropped.not_shown = 24 - keep;
+        if keep < 24 {
+            expected.dropped.by_kind = [("unused_file".to_string(), 24 - keep)].into();
+        }
         let json = serde_json::to_string(&expected).unwrap();
         assert_eq!(
             report::render_json(report.clone(), json.len().div_ceil(4)),

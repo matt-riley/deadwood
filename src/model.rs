@@ -366,10 +366,16 @@ pub struct Summary {
     pub unused_dependencies: usize,
     pub unresolved: usize,
     pub parse_errors: usize,
+    /// Every selected finding, including any withheld by the token budget.
+    #[serde(default)]
+    pub by_kind: BTreeMap<String, usize>,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct Finding {
+    /// Derived from the kind, file and name, so it survives edits elsewhere in the file.
+    #[serde(default)]
+    pub id: String,
     pub kind: String,
     pub severity: String,
     pub file: String,
@@ -378,6 +384,11 @@ pub struct Finding {
     pub confidence: String,
     pub message: String,
     pub evidence: Vec<String>,
+    /// Whether `--fix` can change it, given any flags in `fix_requires`.
+    #[serde(default)]
+    pub fixable: bool,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub fix_requires: Vec<String>,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -389,6 +400,8 @@ pub struct OutputDiagnostic {
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
 pub struct Dropped {
     pub not_shown: usize,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub by_kind: BTreeMap<String, usize>,
 }
 
 impl Project {

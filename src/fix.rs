@@ -1,7 +1,8 @@
 //! Conservative, backed-up source edits. Planning never writes.
 use crate::{
     lang,
-    model::{FixAction, Project, Report, SkippedFixes},
+    model::{Finding, FixAction, Project, Report, SkippedFixes, SymbolKind},
+    scope::Scope,
 };
 use std::{
     collections::{BTreeMap, BTreeSet, HashSet},
@@ -16,12 +17,24 @@ pub struct Change {
     original: Vec<u8>,
     replacement: Option<Vec<u8>>,
 }
+/// The kind and name of each finding that an edit resolves.
+type Edited = HashSet<(String, String)>;
+const DEPENDENCY_KINDS: &[&str] = &[
+    "unused_dependency",
+    "unused_dev_dependency",
+    "unused_catalog",
+];
+fn has(issues: &[&Finding], kind: &str, name: &str) -> bool {
+    issues.iter().any(|f| f.kind == kind && f.name == name)
+}
 #[derive(Debug)]
 pub struct Plan {
     pub actions: Vec<FixAction>,
     pub changes: Vec<Change>,
     /// Packages left alone because incomplete analysis could affect them.
     pub skipped: Vec<SkippedFixes>,
+    /// The file, kind and name of every finding the changes resolve.
+    fixed: HashSet<(String, String, String)>,
     root: PathBuf,
     stamp: u64,
     config_input: Option<(PathBuf, u64)>,
@@ -30,25 +43,100 @@ pub struct Plan {
 pub fn plan(project: &Project, report: &Report, remove_files: bool) -> Result<Plan, String> {
     plan_with(project, report, remove_files, false)
 }
+const REFUSED: &str = "refusing fixes: analysis is incomplete or has unresolved references";
+/// Why no fix may run on this report.
+fn refusal(report: &Report) -> Option<String> {
+    (partial(report) && report.scope.is_none()).then(|| REFUSED.into())
+}
+/// Whether only the packages that problems cannot affect may be fixed.
+fn partial(report: &Report) -> bool {
+    !report.complete || report.summary.unresolved > 0
+}
 pub fn plan_with(
     project: &Project,
     report: &Report,
     remove_files: bool,
     native: bool,
 ) -> Result<Plan, String> {
-    let refused = "refusing fixes: analysis is incomplete or has unresolved references";
-    let partial = !report.complete || report.summary.unresolved > 0;
-    if partial && report.scope.is_none() {
-        return Err(refused.into());
+    if let Some(reason) = refusal(report) {
+        return Err(reason);
     }
     if !project.is_current() {
         return Err("refusing fixes: project changed since analysis".into());
     }
+    let findings: Vec<_> = report.findings.iter().collect();
+    let plan = plan_findings(
+        project,
+        report.scope.as_ref(),
+        &findings,
+        remove_files,
+        native,
+    )?;
+    if partial(report) && plan.actions.is_empty() {
+        return Err(REFUSED.into());
+    }
+    Ok(plan)
+}
+/// Records which findings `--fix` can change, by planning those fixes.
+pub fn mark_fixable(project: &Project, report: &mut Report) {
+    for finding in &mut report.findings {
+        finding.fixable = false;
+        finding.fix_requires.clear();
+    }
+    if refusal(report).is_some() {
+        return;
+    }
+    const REMOVE: &str = "--allow-remove-files";
+    const VERIFY: &str = "--verify-command";
+    let attempts: [&[&str]; 4] = [&[], &[REMOVE], &[VERIFY], &[REMOVE, VERIFY]];
+    for flags in attempts {
+        let (remove, native) = (flags.contains(&REMOVE), flags.contains(&VERIFY));
+        let pending: Vec<_> = report
+            .findings
+            .iter()
+            .filter(|f| {
+                !f.fixable
+                    && (flags.is_empty()
+                        || remove && f.kind == "unused_file"
+                        || !remove && DEPENDENCY_KINDS.contains(&f.kind.as_str()))
+            })
+            .collect();
+        if pending.is_empty() {
+            continue;
+        }
+        let Ok(plan) = plan_findings(project, report.scope.as_ref(), &pending, remove, native)
+        else {
+            // An error stops the whole fix, whatever other flags are given.
+            if flags.is_empty() {
+                return;
+            }
+            continue;
+        };
+        for finding in &mut report.findings {
+            let key = (
+                finding.file.clone(),
+                finding.kind.clone(),
+                finding.name.clone(),
+            );
+            if !finding.fixable && plan.fixed.contains(&key) {
+                finding.fixable = true;
+                finding.fix_requires = flags.iter().map(|f| f.to_string()).collect();
+            }
+        }
+    }
+}
+fn plan_findings(
+    project: &Project,
+    scope: Option<&Scope>,
+    findings: &[&Finding],
+    remove_files: bool,
+    native: bool,
+) -> Result<Plan, String> {
     let mut by_file = BTreeMap::<String, Vec<_>>::new();
     let mut skipped = BTreeMap::<String, (usize, BTreeSet<String>)>::new();
-    for finding in &report.findings {
+    for &finding in findings {
         if finding.severity == "error" {
-            if let Some(scope) = report.scope.as_ref().filter(|_| partial)
+            if let Some(scope) = scope
                 && let Some((package, reasons)) = scope.skip(project, finding)
             {
                 if fixable(finding, remove_files) {
@@ -79,6 +167,7 @@ pub fn plan_with(
                 reasons: summarized(reasons),
             })
             .collect(),
+        fixed: HashSet::new(),
     };
     for (file, issues) in by_file {
         let path = checked_path(&project.root, &file)?;
@@ -94,6 +183,8 @@ pub fn plan_with(
             {
                 return Err("Go semantic file removal requires --verify-command".into());
             }
+            plan.fixed
+                .insert((file.clone(), "unused_file".into(), file.clone()));
             plan.actions.push(FixAction {
                 file: file.clone(),
                 action: "remove_file".into(),
@@ -106,7 +197,7 @@ pub fn plan_with(
             });
             continue;
         }
-        let mut edited = HashSet::new();
+        let mut edited = Edited::new();
         let replacement = replacement_for(
             project,
             &path,
@@ -117,10 +208,20 @@ pub fn plan_with(
             &mut edited,
         )?;
         if let Some(replacement) = replacement.filter(|r| !edited.is_empty() && r != &original) {
+            let mut names = Vec::new();
+            for issue in &issues {
+                if edited.contains(&(issue.kind.clone(), issue.name.clone())) {
+                    plan.fixed
+                        .insert((file.clone(), issue.kind.clone(), issue.name.clone()));
+                    if !names.contains(&issue.name) {
+                        names.push(issue.name.clone());
+                    }
+                }
+            }
             plan.actions.push(FixAction {
                 file: file.clone(),
                 action: "edit".into(),
-                names: issues.iter().filter_map(|f| edited.take(&f.name)).collect(),
+                names,
             });
             plan.changes.push(Change {
                 file,
@@ -128,9 +229,6 @@ pub fn plan_with(
                 replacement: Some(replacement),
             });
         }
-    }
-    if partial && plan.actions.is_empty() {
-        return Err(refused.into());
     }
     Ok(plan)
 }
@@ -161,23 +259,16 @@ fn replacement_for(
     path: &Path,
     file: &str,
     original: &[u8],
-    issues: &[&crate::model::Finding],
+    issues: &[&Finding],
     native: bool,
-    edited: &mut HashSet<String>,
+    edited: &mut Edited,
 ) -> Result<Option<Vec<u8>>, String> {
-    let names: HashSet<_> = issues
+    let dependencies = issues
         .iter()
-        .filter(|f| {
-            matches!(
-                f.kind.as_str(),
-                "unused_dependency" | "unused_dev_dependency" | "unused_catalog"
-            )
-        })
-        .map(|f| f.name.as_str())
-        .collect();
+        .any(|f| DEPENDENCY_KINDS.contains(&f.kind.as_str()));
     Ok(if path.file_name().is_some_and(|n| n == "package.json") {
         fix_package_json(original, issues, edited)?
-    } else if path.file_name().is_some_and(|n| n == "pnpm-workspace.yaml") && !names.is_empty() {
+    } else if path.file_name().is_some_and(|n| n == "pnpm-workspace.yaml") && dependencies {
         Some(
             fix_catalog(
                 std::str::from_utf8(original).map_err(|e| e.to_string())?,
@@ -187,7 +278,7 @@ fn replacement_for(
             .into_bytes(),
         )
     } else if native
-        && !names.is_empty()
+        && dependencies
         && (path
             .file_name()
             .is_some_and(|n| n == "Cargo.toml" || n == "go.mod")
@@ -197,7 +288,7 @@ fn replacement_for(
             fix_native_manifest(
                 path,
                 std::str::from_utf8(original).map_err(|e| e.to_string())?,
-                &names,
+                issues,
                 edited,
             )?
             .into_bytes(),
@@ -205,19 +296,17 @@ fn replacement_for(
     } else if lang::from_path(path).is_some_and(|l| l.is_typescript())
         && !project.files.iter().any(|f| f.path == path && f.compiled)
     {
-        let names: HashSet<_> = issues
+        if !issues
             .iter()
-            .filter(|f| matches!(f.kind.as_str(), "unused_export" | "unused_type"))
-            .map(|f| f.name.as_str())
-            .collect();
-        if names.is_empty() {
+            .any(|f| matches!(f.kind.as_str(), "unused_export" | "unused_type"))
+        {
             None
         } else {
             Some(
                 fix_exports(
                     std::str::from_utf8(original).map_err(|e| e.to_string())?,
                     file,
-                    &names,
+                    issues,
                     edited,
                 )?
                 .into_bytes(),
@@ -258,10 +347,21 @@ fn apply_edits(source: &str, edits: &[(std::ops::Range<usize>, String)]) -> Resu
 fn fix_exports(
     source: &str,
     file: &str,
-    unused: &HashSet<&str>,
-    edited: &mut HashSet<String>,
+    issues: &[&Finding],
+    edited: &mut Edited,
 ) -> Result<String, String> {
     let record = crate::parse::parse(PathBuf::from(file), file.into(), source);
+    let kind = |export: &crate::model::ExportSymbol| match export.kind {
+        SymbolKind::Type => "unused_type",
+        SymbolKind::Value => "unused_export",
+    };
+    // A type and a value can share a name; leave both alone unless both were selected.
+    let mut unused: HashSet<_> = record.exports.iter().map(|e| e.name.clone()).collect();
+    for export in &record.exports {
+        if !has(issues, kind(export), &export.name) {
+            unused.remove(&export.name);
+        }
+    }
     let mut parser = Parser::new();
     parser
         .set_language(&lang::grammar(record.language))
@@ -343,7 +443,7 @@ fn fix_exports(
     let remaining: HashSet<_> = updated.exports.iter().map(|e| &e.name).collect();
     for export in record.exports {
         if unused.contains(export.name.as_str()) && !remaining.contains(&export.name) {
-            edited.insert(export.name);
+            edited.insert((kind(&export).into(), export.name));
         }
     }
     Ok(result)
@@ -490,8 +590,8 @@ pub fn apply(plan: &Plan, verify: Option<&str>) -> Result<Option<PathBuf>, Strin
 fn fix_native_manifest(
     path: &Path,
     source: &str,
-    unused: &HashSet<&str>,
-    edited: &mut HashSet<String>,
+    issues: &[&Finding],
+    edited: &mut Edited,
 ) -> Result<String, String> {
     if path.file_name().is_some_and(|n| n == "Cargo.toml") {
         let value: toml::Value = toml::from_str(source).map_err(|e| e.to_string())?;
@@ -517,11 +617,15 @@ fn fix_native_manifest(
             .map_err(|e| e.to_string())?;
         fn remove(
             table: &mut toml_edit::Table,
-            unused: &HashSet<&str>,
+            issues: &[&Finding],
             protected: &HashSet<String>,
-            edited: &mut HashSet<String>,
+            edited: &mut Edited,
         ) {
-            for section in ["dependencies", "dev-dependencies", "build-dependencies"] {
+            for (section, kind) in [
+                ("dependencies", "unused_dependency"),
+                ("dev-dependencies", "unused_dev_dependency"),
+                ("build-dependencies", "unused_dependency"),
+            ] {
                 if let Some(deps) = table
                     .get_mut(section)
                     .and_then(toml_edit::Item::as_table_mut)
@@ -530,25 +634,25 @@ fn fix_native_manifest(
                         .iter()
                         .map(|(n, _)| n.to_string())
                         .filter(|name| {
-                            unused.contains(name.replace('-', "_").as_str())
+                            has(issues, kind, &name.replace('-', "_"))
                                 && !protected.contains(&name.replace('-', "_"))
                         })
                         .collect();
                     for name in names {
                         deps.remove(&name);
-                        edited.insert(name.replace('-', "_"));
+                        edited.insert((kind.into(), name.replace('-', "_")));
                     }
                 }
             }
         }
-        remove(document.as_table_mut(), unused, &protected, edited);
+        remove(document.as_table_mut(), issues, &protected, edited);
         if let Some(targets) = document
             .get_mut("target")
             .and_then(toml_edit::Item::as_table_mut)
         {
             for (_, target) in targets.iter_mut() {
                 if let Some(table) = target.as_table_mut() {
-                    remove(table, unused, &protected, edited);
+                    remove(table, issues, &protected, edited);
                 }
             }
         }
@@ -575,9 +679,9 @@ fn fix_native_manifest(
                 text.strip_prefix("require ")
             };
             if let Some(name) = dep.and_then(|s| s.split_whitespace().next())
-                && unused.contains(name)
+                && has(issues, "unused_dependency", name)
             {
-                edited.insert(name.to_string());
+                edited.insert(("unused_dependency".into(), name.to_string()));
                 continue;
             }
             output.push_str(line);
@@ -633,9 +737,9 @@ fn fix_native_manifest(
                         .map(|n| source[n.byte_range()].trim_matches(['\'', '"']))
                         .unwrap_or("");
                     if let Some(name) = raw.split_whitespace().next()
-                        && unused.contains(name)
+                        && has(issues, "unused_dependency", name)
                     {
-                        edited.insert(name.to_string());
+                        edited.insert(("unused_dependency".into(), name.to_string()));
                         return false;
                     }
                     true
@@ -656,20 +760,10 @@ fn fix_native_manifest(
 
 fn fix_package_json(
     original: &[u8],
-    issues: &[&crate::model::Finding],
-    edited: &mut HashSet<String>,
+    issues: &[&Finding],
+    edited: &mut Edited,
 ) -> Result<Option<Vec<u8>>, String> {
     let mut v: serde_json::Value = serde_json::from_slice(original).map_err(|e| e.to_string())?;
-    let dependencies: HashSet<_> = issues
-        .iter()
-        .filter(|f| {
-            matches!(
-                f.kind.as_str(),
-                "unused_dependency" | "unused_dev_dependency"
-            )
-        })
-        .map(|f| f.name.as_str())
-        .collect();
     let catalogs: HashSet<_> = issues
         .iter()
         .filter(|f| f.kind == "unused_catalog")
@@ -680,26 +774,36 @@ fn fix_package_json(
                 .map(|ns| (ns, f.name.as_str()))
         })
         .collect();
-    let mut keep = |name: &str, unused: bool| {
+    let mut keep = |kind: &str, name: &str, unused: bool| {
         if unused {
-            edited.insert(name.to_string());
+            edited.insert((kind.into(), name.to_string()));
         }
         !unused
     };
-    for key in ["dependencies", "devDependencies"] {
+    for (key, kind) in [
+        ("dependencies", "unused_dependency"),
+        ("devDependencies", "unused_dev_dependency"),
+    ] {
         if let Some(m) = v.get_mut(key).and_then(serde_json::Value::as_object_mut) {
-            m.retain(|name, _| keep(name, dependencies.contains(name.as_str())));
+            m.retain(|name, _| keep(kind, name, has(issues, kind, name)));
         }
     }
     for key in ["catalog", "catalogs"] {
         if let Some(m) = v.get_mut(key).and_then(serde_json::Value::as_object_mut) {
             if key == "catalog" {
-                m.retain(|name, _| keep(name, catalogs.contains(&("default", name.as_str()))));
+                m.retain(|name, _| {
+                    keep(
+                        "unused_catalog",
+                        name,
+                        catalogs.contains(&("default", name.as_str())),
+                    )
+                });
             } else {
                 for (namespace, catalog) in m.iter_mut() {
                     if let Some(catalog) = catalog.as_object_mut() {
                         catalog.retain(|name, _| {
                             keep(
+                                "unused_catalog",
                                 name,
                                 catalogs.contains(&(namespace.as_str(), name.as_str())),
                             )
@@ -722,11 +826,7 @@ fn fix_package_json(
     })
 }
 
-fn fix_catalog(
-    source: &str,
-    issues: &[&crate::model::Finding],
-    edited: &mut HashSet<String>,
-) -> Result<String, String> {
+fn fix_catalog(source: &str, issues: &[&Finding], edited: &mut Edited) -> Result<String, String> {
     let lines: Vec<_> = source.split_inclusive('\n').collect();
     let mut offset = 0;
     let mut edits = Vec::new();
@@ -740,7 +840,7 @@ fn fix_catalog(
                     .is_some_and(|(key, _)| key.trim_matches(['\'', '"']) == issue.name)
             {
                 edits.push((offset..offset + line.len(), String::new()));
-                edited.insert(issue.name.clone());
+                edited.insert((issue.kind.clone(), issue.name.clone()));
             }
         }
         offset += line.len();

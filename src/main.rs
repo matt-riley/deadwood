@@ -204,10 +204,10 @@ fn scoped_report(
     cli: &Cli,
     project: &Project,
     graph: &Graph,
-    with_traces: bool,
+    presented: bool,
 ) -> Result<Report, String> {
     let mut findings = report::build(project, graph);
-    if with_traces
+    if presented
         && (cli.trace
             || cli.trace_file.is_some()
             || cli.trace_export.is_some()
@@ -222,6 +222,9 @@ fn scoped_report(
         );
     }
     filter_workspaces(project, &mut findings, &cli.workspace)?;
+    if presented {
+        deadwood_cli::fix::mark_fixable(project, &mut findings);
+    }
     Ok(findings)
 }
 
@@ -279,22 +282,7 @@ fn filter_workspaces(
     };
     report.findings.retain(|f| matches(&f.file));
     report.traces.retain(|t| matches(&t.file));
-    report.summary.unused_files = report
-        .findings
-        .iter()
-        .filter(|f| f.kind == "unused_file")
-        .count();
-    report.summary.unused_dependencies = report
-        .findings
-        .iter()
-        .filter(|f| {
-            matches!(
-                f.kind.as_str(),
-                "unused_dependency" | "unused_dev_dependency"
-            )
-        })
-        .count();
-    report.ok = report.complete && !report.findings.iter().any(|f| f.severity == "error");
+    report::recount(report);
     Ok(())
 }
 fn discover_project(cli: &Cli) -> Result<Project, String> {

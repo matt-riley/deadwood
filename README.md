@@ -83,6 +83,9 @@ JSON defaults to `--max-tokens 4000` (estimated at four bytes per token).
 Use `0` for unlimited output. Limits from 1 to 19 are rejected before fixes
 run. When the full report cannot fit, the minimum response keeps `v`,
 `complete`, `ok` and the withheld finding count (`dropped.not_shown`).
+When it has to leave findings out, it keeps the most useful ones: errors before
+warnings, then higher confidence, then fixable ones, then broken references
+before unused files, dependencies and symbols.
 `--trace` includes all available file/export/dependency reference traces;
 the targeted flags above narrow them. Traces are static reference citations,
 not runtime execution traces.
@@ -138,6 +141,22 @@ verdict to code scanning; incomplete analysis still fails the job.
         if: ${{ !cancelled() }}
         with:
           sarif_file: ${{ runner.temp }}/deadwood.sarif
+```
+
+### Finding fields for agents
+
+- `id` identifies a finding by its kind, file and name, so it stays the same when
+  lines move or other code changes. Renaming the file or symbol gives a new id.
+  SARIF uses it as the `deadwoodId/v1` partial fingerprint.
+- `fixable` says whether `--fix` can change the finding, worked out by planning
+  the fix. `fix_requires` lists any extra flags that needs. Nothing is fixable
+  while `--fix` would refuse to run, and warnings never are.
+- `summary.by_kind` counts every selected finding, including withheld ones.
+  `dropped.by_kind` counts the withheld ones, and is omitted when there are none
+  or the budget is too small to hold it.
+
+```json
+{"id":"568c649174bae5e2","kind":"unused_file","name":"src/dead.ts","fixable":true,"fix_requires":["--allow-remove-files"]}
 ```
 
 ## Analysis support
