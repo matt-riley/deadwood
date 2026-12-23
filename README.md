@@ -89,6 +89,8 @@ without a configured compiler stay unresolved because they can hide imports.
 Declarations in generated Go files, Go test harnesses, exported receiver methods, Rust trait implementations/tests and LÖVE callbacks are conservatively
 preserved. So are Rust items exported by attributes such as `#[no_mangle]`,
 `#[wasm_bindgen]`, `#[napi]` and `#[pyfunction]`.
+A Rust library's public API, including items re-exported with `pub use`, is not
+reported unless `include_entry_exports` is set.
 
 Rust receiver types are not inferred, so a method counts as used when any
 reachable file calls a method of that name. Paths such as `Store::open` match

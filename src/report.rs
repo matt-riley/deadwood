@@ -160,46 +160,6 @@ fn member_finding(
         vec![format!("member of {namespace}")],
     )
 }
-fn public_api(project: &Project, index: usize) -> bool {
-    if project.files[index].language == crate::model::Language::Go {
-        return true;
-    }
-    let Some(manifest) = project.owner(index) else {
-        return false;
-    };
-    let Some(library) = &manifest.library else {
-        return false;
-    };
-    let path = manifest
-        .path
-        .parent()
-        .unwrap_or(&project.root)
-        .join(library);
-    let Some(root) = project.files.iter().position(|f| f.path == path) else {
-        return false;
-    };
-    let mut stack = vec![root];
-    let mut seen = HashSet::new();
-    while let Some(file) = stack.pop() {
-        if !seen.insert(file) {
-            continue;
-        }
-        if file == index {
-            return true;
-        }
-        for import in &project.files[file].imports {
-            if import.kind == crate::model::ImportKind::RustModule && import.public {
-                stack.extend(resolve::resolve_import(
-                    project,
-                    file,
-                    &import.raw,
-                    import.kind,
-                ));
-            }
-        }
-    }
-    false
-}
 pub(crate) fn dependency_matches(
     project: &Project,
     manifest: &crate::model::PackageManifest,
@@ -629,6 +589,7 @@ fn duplicate_findings(project: &Project, _graph: &Graph, findings: &mut Vec<Find
 
 fn symbol_findings(project: &Project, graph: &Graph, findings: &mut Vec<Finding>) {
     let roots: HashSet<_> = graph.roots.iter().map(|r| r.file).collect();
+    let api = resolve::RustApi::new(project);
     for (index, file) in project
         .files
         .iter()
@@ -641,7 +602,7 @@ fn symbol_findings(project: &Project, graph: &Graph, findings: &mut Vec<Finding>
         if file.language.is_typescript() {
             typescript_findings(project, graph, index, roots.contains(&index), findings);
         } else {
-            native_findings(project, graph, index, findings);
+            native_findings(project, graph, &api, index, findings);
         }
     }
 }
@@ -738,7 +699,13 @@ fn typescript_findings(
         }
     }
 }
-fn native_findings(project: &Project, graph: &Graph, index: usize, findings: &mut Vec<Finding>) {
+fn native_findings(
+    project: &Project,
+    graph: &Graph,
+    api: &resolve::RustApi<'_>,
+    index: usize,
+    findings: &mut Vec<Finding>,
+) {
     let file = &project.files[index];
     let used = |index: usize, name: &str| {
         graph
@@ -763,7 +730,7 @@ fn native_findings(project: &Project, graph: &Graph, index: usize, findings: &mu
             || matches!(symbol.name.as_str(), "main" | "init" | "tests")
             || symbol.public
                 && library
-                && public_api(project, index)
+                && (file.language == crate::model::Language::Go || api.exposes(index, symbol))
                 && !resolve::include_entry_exports(project, index)
         {
             continue;

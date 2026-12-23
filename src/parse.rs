@@ -1159,10 +1159,14 @@ fn visit_rust(
     if node.kind() == "use_declaration"
         && let Some(argument) = node.child_by_field_name("argument")
     {
+        let mut c = node.walk();
+        let public = node
+            .named_children(&mut c)
+            .any(|n| n.kind() == "visibility_modifier" && text(n, source) == "pub");
         for (raw, alias) in rust_use(argument, "", source) {
             let raw = file_path(raw, node, source);
             imports.push(Import {
-                public: false,
+                public,
                 type_only: false,
                 inferred: false,
                 nested: node.parent().is_some_and(|p| p.kind() != "source_file"),
