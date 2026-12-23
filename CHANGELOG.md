@@ -1,5 +1,15 @@
 # Changelog
 
+## [0.1.5](https://github.com/matt-riley/deadwood/compare/v0.1.4...v0.1.5) (2026-12-23)
+
+
+### Bug Fixes
+
+* **rust:** count method calls from files that do not import the type ([#12](https://github.com/matt-riley/deadwood/issues/12)) ([19f4002](https://github.com/matt-riley/deadwood/commit/19f400268c674a9a8e7eea53132d4baae7eefce7))
+* **rust:** follow parent modules, globs and re-exports to definitions ([#14](https://github.com/matt-riley/deadwood/issues/14)) ([86f30a5](https://github.com/matt-riley/deadwood/commit/86f30a5b88960511ed2c946839bda5c3f9b304f9))
+* **rust:** keep exported items and names captured by format strings ([#15](https://github.com/matt-riley/deadwood/issues/15)) ([5689cae](https://github.com/matt-riley/deadwood/commit/5689caeeba3d63630f9c50a09a5eae16bc113dc0))
+* **rust:** treat re-exported library items as public API ([#16](https://github.com/matt-riley/deadwood/issues/16)) ([2069f86](https://github.com/matt-riley/deadwood/commit/2069f86f702784983c1d5f7bf8116c4aec3fcb06))
+
 ## [0.1.4](https://github.com/matt-riley/deadwood/compare/v0.1.3...v0.1.4) (2026-12-22)
 
 
