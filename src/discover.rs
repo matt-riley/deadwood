@@ -1110,6 +1110,28 @@ fn catalog_entries(root: &Path) -> Option<(PathBuf, Vec<CatalogEntry>)> {
     Some((path, entries))
 }
 
+/// Dependencies with a `package` key, including those a workspace shares with its members.
+fn cargo_renames(value: &toml::Value) -> BTreeMap<String, String> {
+    let targets = value.get("target").and_then(toml::Value::as_table);
+    let mut renamed = BTreeMap::new();
+    for owner in std::iter::once(value)
+        .chain(value.get("workspace"))
+        .chain(targets.into_iter().flat_map(|t| t.values()))
+    {
+        for section in ["dependencies", "build-dependencies", "dev-dependencies"] {
+            let Some(table) = owner.get(section).and_then(toml::Value::as_table) else {
+                continue;
+            };
+            for (name, dependency) in table {
+                if let Some(package) = dependency.get("package").and_then(toml::Value::as_str) {
+                    renamed.insert(name.replace('-', "_"), package.replace('-', "_"));
+                }
+            }
+        }
+    }
+    renamed
+}
+
 fn load_cargo_manifest(root: &Path) -> Option<PackageManifest> {
     let path = root.join("Cargo.toml");
     let text = fs::read_to_string(&path).ok()?;
@@ -1155,9 +1177,22 @@ fn load_cargo_manifest(root: &Path) -> Option<PackageManifest> {
             kind: "development",
         }));
     }
+    let package_name = value
+        .get("package")
+        .and_then(toml::Value::as_table)
+        .and_then(|package| package.get("name"))
+        .and_then(toml::Value::as_str)
+        .map(|name| name.replace('-', "_"));
     Some(PackageManifest {
         source: text.clone(),
         kind: ManifestKind::Cargo,
+        crate_name: value
+            .get("lib")
+            .and_then(|lib| lib.get("name"))
+            .and_then(toml::Value::as_str)
+            .map(str::to_string)
+            .or_else(|| package_name.clone()),
+        renamed: cargo_renames(&value),
         library: value
             .get("lib")
             .and_then(|l| l.get("path"))
@@ -1169,12 +1204,7 @@ fn load_cargo_manifest(root: &Path) -> Option<PackageManifest> {
                     .then(|| "src/lib.rs".into())
             }),
         path,
-        package_name: value
-            .get("package")
-            .and_then(toml::Value::as_table)
-            .and_then(|package| package.get("name"))
-            .and_then(toml::Value::as_str)
-            .map(|name| name.replace('-', "_")),
+        package_name,
         entries: cargo_entries(root, &value),
         dependencies,
         optional_peers: Vec::new(),

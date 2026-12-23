@@ -97,6 +97,8 @@ reachable file calls a method of that name. Paths such as `Store::open` match
 only the named type, or any type when the name is an alias.
 Other Rust items are followed through `super`, `crate`, globs and re-exports to the
 file that defines them, then matched by name.
+Paths into another workspace crate are followed to its library, including through
+`[lib] name`, renamed dependencies and `pub extern crate` or `pub use` re-exports.
 
 Built-in entry adapters cover Next, Remix/React Router, Astro, SvelteKit, Nuxt,
 Storybook and common test/config files. They activate from package dependencies;

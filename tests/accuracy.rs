@@ -695,3 +695,109 @@ fn rust_library_reexports_are_public_api() {
         r.findings
     );
 }
+
+#[test]
+fn rust_paths_into_other_crates_use_their_items() {
+    let f = Fixture::new(&[
+        (
+            "Cargo.toml",
+            "[workspace]\nmembers=['core','fancy','facade','app']\n[workspace.dependencies]\nshared={path='core',package='my-core'}\n",
+        ),
+        (
+            "core/Cargo.toml",
+            "[package]\nname='my-core'\nversion='0.1.0'\n",
+        ),
+        (
+            "core/src/lib.rs",
+            "pub mod tools;\npub fn direct() {}\npub fn globbed() {}\npub fn listed() {}\npub fn tested() {}\npub fn from_bin() {}\npub fn by_alias() {}\npub fn by_workspace() {}\npub fn via_facade() {}\npub fn in_macro() -> u8 { 1 }\npub fn idle() {}\npub struct Named;\npub struct Unnamed;",
+        ),
+        (
+            "core/src/tools.rs",
+            "pub mod nested;\npub fn hammer() {}\npub fn spare() {}",
+        ),
+        ("core/src/tools/nested.rs", "pub fn nail() {}"),
+        ("core/src/main.rs", "fn main() { my_core::from_bin() }"),
+        (
+            "core/tests/it.rs",
+            "use my_core::tested;\n#[test] fn works() { tested() }",
+        ),
+        (
+            "fancy/Cargo.toml",
+            "[package]\nname='other-pkg'\nversion='0.1.0'\n[lib]\nname='fancy_lib'\npath='lib.rs'\n",
+        ),
+        (
+            "fancy/lib.rs",
+            "pub fn fancy() {}\npub fn plain() {}\npub fn own_name() {}",
+        ),
+        ("fancy/src/main.rs", "fn main() { fancy_lib::own_name() }"),
+        (
+            "facade/Cargo.toml",
+            "[package]\nname='facade'\nversion='0.1.0'\n[dependencies]\nmy-core={path='../core'}\n",
+        ),
+        ("facade/src/lib.rs", "pub extern crate my_core as inner;"),
+        (
+            "app/Cargo.toml",
+            "[package]\nname='app'\nversion='0.1.0'\n[dependencies]\nmy-core={path='../core'}\nother-pkg={path='../fancy'}\nfacade={path='../facade'}\nold-name={path='../core',package='my-core'}\nshared={workspace=true}\n",
+        ),
+        (
+            "app/src/main.rs",
+            "mod glob; mod helper;\nuse my_core::{listed, tools, Named};\nfn main() {\n    my_core::direct(); listed(); tools::hammer(); tools::nested::nail(); let _ = Named;\n    old_name::by_alias(); shared::by_workspace(); fancy_lib::fancy(); facade::inner::via_facade();\n    println!(\"{}\", my_core::in_macro()); helper::idle(); helper::plain(); glob::go();\n}",
+        ),
+        (
+            "app/src/glob.rs",
+            "use my_core::*;\npub fn go() { globbed() }",
+        ),
+        ("app/src/helper.rs", "pub fn idle() {}\npub fn plain() {}"),
+    ]);
+    let p =
+        discover::discover_with(f.path(), None, true, |c| c.include_entry_exports = true).unwrap();
+    let r = report::build(&p, &resolve::build(&p));
+    assert!(r.complete && r.summary.unresolved == 0, "{:?}", r.findings);
+    let mut found: Vec<_> = r
+        .findings
+        .iter()
+        .map(|f| (f.file.as_str(), f.name.as_str()))
+        .collect();
+    found.sort();
+    assert_eq!(
+        found,
+        [
+            ("core/src/lib.rs", "Unnamed"),
+            ("core/src/lib.rs", "idle"),
+            ("core/src/tools.rs", "spare"),
+            ("fancy/lib.rs", "plain"),
+        ],
+        "{:?}",
+        r.findings
+    );
+}
+
+#[test]
+fn many_rust_globs_resolve_without_retrying_each_other() {
+    let globs: String = (0..12).map(|i| format!("use absent{i}::*;\n")).collect();
+    let f = Fixture::new(&[
+        ("Cargo.toml", CARGO),
+        (
+            "src/main.rs",
+            &format!(
+                "{globs}mod one; mod two; use one::*;\nfn main() {{ reached(); missing::call(); }}"
+            ),
+        ),
+        ("src/one.rs", "pub use super::two::*; pub use super::*;"),
+        (
+            "src/two.rs",
+            "pub use super::one::*;\npub fn reached() {}\npub fn unreached() {}",
+        ),
+    ]);
+    let (send, receive) = std::sync::mpsc::channel();
+    std::thread::spawn(move || drop(send.send(f.report())));
+    let r = receive
+        .recv_timeout(std::time::Duration::from_secs(20))
+        .expect("glob resolution must not grow with every glob in scope");
+    assert_eq!(
+        kinds(&r, "unused_symbol"),
+        ["unreached"],
+        "{:?}",
+        r.findings
+    );
+}
