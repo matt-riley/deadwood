@@ -92,7 +92,7 @@ impl Scope {
     /// The package holding a finding and why it must not be fixed, if it must not.
     pub fn skip(&self, project: &Project, finding: &Finding) -> Option<(String, Vec<String>)> {
         let path = project.root.join(&finding.file);
-        let file = project.files.iter().position(|f| f.path == path);
+        let file = project.file_at(&path);
         let mut owners: BTreeSet<_> = self.nearest(&path).into_iter().collect();
         owners.extend(file.into_iter().flat_map(|f| self.owners(project, f)));
         let mut reasons: BTreeSet<_> = owners

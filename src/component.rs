@@ -221,18 +221,29 @@ impl Reader<'_> {
         }
     }
 
-    /// `import` and `export` blocks start a line and end at a blank one.
+    /// `import` blocks start a line and end at a blank one, or at text after a finished statement.
     fn mdx_imports(&mut self, start: usize) {
         let mut offset = start;
         let mut block: Option<Range<usize>> = None;
         for line in self.source[start..].split_inclusive('\n') {
             let end = offset + line.len();
             let covered = self.covered.iter().any(|r| r.contains(&offset));
-            if covered || line.trim().is_empty() {
+            let prose = block
+                .as_ref()
+                .is_some_and(|block| prose_follows(&self.source[block.clone()], line));
+            if covered || prose || line.trim().is_empty() {
                 self.kept.extend(block.take());
+            }
+            if covered || line.trim().is_empty() {
+                // Not code.
             } else if let Some(block) = &mut block {
                 block.end = end;
-            } else if line.starts_with("import ") && line.contains(['"', '\'', '{']) {
+            } else if line.starts_with("import ")
+                && (line.contains(['"', '\'', '{'])
+                    || ["from '", "from \""]
+                        .iter()
+                        .any(|from| self.source[end..].trim_start().starts_with(from)))
+            {
                 block = Some(offset..end);
             }
             offset = end;
@@ -463,6 +474,50 @@ impl Component {
             .collect();
         record.symbol_imports.extend(loaded);
     }
+}
+
+/// Whether `line` is Markdown rather than more of the MDX code in `block`.
+fn prose_follows(block: &str, line: &str) -> bool {
+    if ["import ", "export "]
+        .iter()
+        .any(|word| line.starts_with(word))
+    {
+        return false;
+    }
+    let mut last = 0;
+    let mut offset = 0;
+    for line in block.split_inclusive('\n') {
+        if ["import ", "export "]
+            .iter()
+            .any(|word| line.starts_with(word))
+        {
+            last = offset;
+        }
+        offset += line.len();
+    }
+    let statement = &block[last..];
+    let count = |c: char| statement.matches(c).count();
+    if statement.starts_with("export ") {
+        // Where an export ends is unclear, but no code looks like a heading.
+        let text = line.trim_start_matches('#');
+        return text.len() < line.len()
+            && text.starts_with(char::is_whitespace)
+            && [('{', '}'), ('(', ')'), ('[', ']')]
+                .iter()
+                .all(|(open, close)| count(*open) == count(*close));
+    }
+    // An import is finished once its module is named, after any list of names.
+    let quote = statement.find(['"', '\'']);
+    let module = match statement.find('{') {
+        Some(open) if quote.is_none_or(|quote| open < quote) => {
+            statement[open..].split_once('}').map(|(_, rest)| rest)
+        }
+        _ => Some(statement),
+    };
+    module.is_some_and(|rest| {
+        rest.find(['"', '\''])
+            .is_some_and(|at| rest[at + 1..].contains(&rest[at..=at]))
+    }) && count('{') == count('}')
 }
 
 fn line_at(source: &str, at: usize) -> u32 {
@@ -700,6 +755,29 @@ mod tests {
         let source = "````md\n```js\n```\nimport 'a'\n````\nimport B from 'b'\n";
         let script = extract("a.mdx", source).unwrap().script;
         assert_eq!(script.trim_matches([';', '\n', ' ']), "import B from 'b'");
+    }
+
+    #[test]
+    fn mdx_prose_can_follow_an_import_without_a_blank_line() {
+        for (code, prose) in [
+            ("import A from './a'\n", "# Welcome\n<A />\n"),
+            ("import A from './a'\n", "It's a {plain} paragraph\n"),
+            ("import './a';\nimport B from './b' // don't\n", "<B />\n"),
+            ("import {\n  a,\n  'b-c' as b\n} from './a'\n", "- item\n"),
+            ("import A\n  from './a'\n", "## Title\n"),
+            ("import d from './d.json' with { type: 'json' }\n", "Text\n"),
+            (
+                "import A from './a'\nexport const m = {\n  a: A,\n}\n",
+                "# Title\n",
+            ),
+        ] {
+            let script = extract("a.mdx", &format!("{code}{prose}")).unwrap().script;
+            assert_eq!(
+                script.trim_end_matches([';', '\n', ' ']),
+                code.trim_end_matches([';', '\n']),
+                "{prose}"
+            );
+        }
     }
 
     #[test]
