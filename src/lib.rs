@@ -4,6 +4,7 @@ pub mod discover;
 pub mod fix;
 pub mod go;
 pub mod lang;
+mod lines;
 pub mod model;
 pub mod output;
 pub mod parse;

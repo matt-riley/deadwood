@@ -154,6 +154,7 @@ pub enum ManifestKind {
 pub struct Dependency {
     pub name: String,
     pub kind: &'static str,
+    pub line: u32,
 }
 
 #[derive(Clone, Debug, Default)]
@@ -167,6 +168,7 @@ pub struct CatalogEntry {
 pub struct CatalogReference {
     pub namespace: String,
     pub name: String,
+    pub line: u32,
 }
 
 #[derive(Clone, Debug, Default)]
@@ -190,6 +192,8 @@ pub struct PackageManifest {
     pub dependencies: Vec<Dependency>,
     pub optional_peers: Vec<String>,
     pub binaries: Vec<String>,
+    /// The script line that first invokes each of `binaries`.
+    pub binary_lines: BTreeMap<String, u32>,
     pub catalog_path: Option<PathBuf>,
     pub catalog_entries: Vec<CatalogEntry>,
     pub catalog_references: Vec<CatalogReference>,

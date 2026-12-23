@@ -906,7 +906,7 @@ fn dependency_findings(project: &Project, graph: &Graph, findings: &mut Vec<Find
                     "unused_dependency"
                 },
                 &display_path(project, &manifest.path),
-                1,
+                dependency.line,
                 &dependency.name,
                 "medium",
                 "dependency has no reachable reference",
@@ -919,7 +919,7 @@ fn dependency_findings(project: &Project, graph: &Graph, findings: &mut Vec<Find
                     findings.push(finding(
                         "unlisted_binary",
                         &display_path(project, &manifest.path),
-                        1,
+                        manifest.binary_lines.get(binary).copied().unwrap_or(1),
                         binary,
                         "medium",
                         "script invokes an undeclared binary",
@@ -940,7 +940,11 @@ fn dependency_findings(project: &Project, graph: &Graph, findings: &mut Vec<Find
                     findings.push(finding(
                         "optional_peer_dependency",
                         &display_path(project, &manifest.path),
-                        1,
+                        manifest
+                            .dependencies
+                            .iter()
+                            .find(|d| d.name == *peer && d.kind == "peer")
+                            .map_or(1, |d| d.line),
                         peer,
                         "medium",
                         "referenced peer is declared optional",
@@ -1046,7 +1050,7 @@ fn catalog_findings(project: &Project, _graph: &Graph, findings: &mut Vec<Findin
                 findings.push(finding(
                     "catalog_reference",
                     &display_path(project, &manifest.path),
-                    1,
+                    reference.line,
                     &reference.name,
                     "high",
                     "catalog reference has no entry",

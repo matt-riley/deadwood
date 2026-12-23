@@ -1,3 +1,4 @@
+use crate::lines::Lines;
 use crate::model::{
     CatalogEntry, CatalogReference, Config, Dependency, Diagnostic, Language, ManifestKind,
     PackageManifest, Project, Root,
@@ -972,6 +973,7 @@ fn load_package_manifest(root: &Path) -> Option<PackageManifest> {
     let path = root.join("package.json");
     let text = fs::read_to_string(&path).ok()?;
     let value: Value = serde_json::from_str(&text).ok()?;
+    let lines = Lines::json(&text);
 
     let mut entries = Vec::new();
     for key in ["main", "module"] {
@@ -997,6 +999,7 @@ fn load_package_manifest(root: &Path) -> Option<PackageManifest> {
             dependencies.extend(values.keys().map(|name| Dependency {
                 name: name.clone(),
                 kind,
+                line: lines.get(&[key, name]),
             }));
         }
     }
@@ -1019,19 +1022,26 @@ fn load_package_manifest(root: &Path) -> Option<PackageManifest> {
         .cloned()
         .collect();
 
-    let catalog_references = catalog_references(&value);
+    let catalog_references = catalog_references(&value, &lines);
     let (catalog_path, catalog_entries) = catalog_entries(root)
         .map(|(path, entries)| (Some(path), entries))
-        .unwrap_or_else(|| (Some(path.clone()), manifest_catalog_entries(&value)));
+        .unwrap_or_else(|| (Some(path.clone()), manifest_catalog_entries(&value, &lines)));
 
-    let binaries = value
+    let mut binaries = Vec::new();
+    let mut binary_lines = BTreeMap::new();
+    for (script, command) in value
         .get("scripts")
         .and_then(Value::as_object)
         .into_iter()
-        .flat_map(|scripts| scripts.values())
-        .filter_map(Value::as_str)
-        .flat_map(script_binaries)
-        .collect();
+        .flatten()
+    {
+        for binary in command.as_str().map(script_binaries).unwrap_or_default() {
+            let line = lines.get(&["scripts", script]);
+            let first = binary_lines.entry(binary.clone()).or_insert(line);
+            *first = line.min(*first);
+            binaries.push(binary);
+        }
+    }
 
     let TsSettings {
         aliases,
@@ -1062,6 +1072,7 @@ fn load_package_manifest(root: &Path) -> Option<PackageManifest> {
         dependencies,
         optional_peers,
         binaries,
+        binary_lines,
         catalog_path,
         catalog_entries,
         catalog_references,
@@ -1069,7 +1080,7 @@ fn load_package_manifest(root: &Path) -> Option<PackageManifest> {
     })
 }
 
-fn catalog_references(value: &Value) -> Vec<CatalogReference> {
+fn catalog_references(value: &Value, lines: &Lines) -> Vec<CatalogReference> {
     let mut references = Vec::new();
     for key in [
         "dependencies",
@@ -1095,19 +1106,20 @@ fn catalog_references(value: &Value) -> Vec<CatalogReference> {
                     namespace.to_string()
                 },
                 name: name.clone(),
+                line: lines.get(&[key, name]),
             });
         }
     }
     references
 }
 
-fn manifest_catalog_entries(value: &Value) -> Vec<CatalogEntry> {
+fn manifest_catalog_entries(value: &Value, lines: &Lines) -> Vec<CatalogEntry> {
     let mut entries = Vec::new();
     if let Some(catalog) = value.get("catalog").and_then(Value::as_object) {
         entries.extend(catalog.keys().map(|name| CatalogEntry {
             namespace: "default".to_string(),
             name: name.clone(),
-            line: 1,
+            line: lines.get(&["catalog", name]),
         }));
     }
     if let Some(catalogs) = value.get("catalogs").and_then(Value::as_object) {
@@ -1116,7 +1128,7 @@ fn manifest_catalog_entries(value: &Value) -> Vec<CatalogEntry> {
                 entries.extend(catalog.keys().map(|name| CatalogEntry {
                     namespace: namespace.clone(),
                     name: name.clone(),
-                    line: 1,
+                    line: lines.get(&["catalogs", namespace, name]),
                 }));
             }
         }
@@ -1208,47 +1220,29 @@ fn load_cargo_manifest(root: &Path) -> Option<PackageManifest> {
     let path = root.join("Cargo.toml");
     let text = fs::read_to_string(&path).ok()?;
     let value: toml::Value = toml::from_str(&text).ok()?;
+    let lines = Lines::toml(&text);
     let mut dependencies = Vec::new();
-    if let Some(targets) = value.get("target").and_then(toml::Value::as_table) {
-        for target in targets.values() {
-            for (section, kind) in [
-                ("dependencies", "runtime"),
-                ("build-dependencies", "build"),
-                ("dev-dependencies", "development"),
-            ] {
-                if let Some(table) = target.get(section).and_then(toml::Value::as_table) {
-                    dependencies.extend(table.keys().map(|name| Dependency {
-                        name: name.replace('-', "_"),
-                        kind,
-                    }));
-                }
+    let mut collect = |owner: &toml::Value, path: &[&str]| {
+        for (section, kind) in [
+            ("dependencies", "runtime"),
+            ("build-dependencies", "build"),
+            ("dev-dependencies", "development"),
+        ] {
+            if let Some(table) = owner.get(section).and_then(toml::Value::as_table) {
+                dependencies.extend(table.keys().map(|name| Dependency {
+                    name: name.replace('-', "_"),
+                    kind,
+                    line: lines.get(&[path, &[section, name]].concat()),
+                }));
             }
         }
+    };
+    if let Some(targets) = value.get("target").and_then(toml::Value::as_table) {
+        for (cfg, target) in targets {
+            collect(target, &["target", cfg]);
+        }
     }
-    if let Some(table) = value.get("dependencies").and_then(toml::Value::as_table) {
-        dependencies.extend(table.keys().map(|name| Dependency {
-            name: name.replace('-', "_"),
-            kind: "runtime",
-        }));
-    }
-    if let Some(table) = value
-        .get("build-dependencies")
-        .and_then(toml::Value::as_table)
-    {
-        dependencies.extend(table.keys().map(|name| Dependency {
-            name: name.replace('-', "_"),
-            kind: "build",
-        }));
-    }
-    if let Some(table) = value
-        .get("dev-dependencies")
-        .and_then(toml::Value::as_table)
-    {
-        dependencies.extend(table.keys().map(|name| Dependency {
-            name: name.replace('-', "_"),
-            kind: "development",
-        }));
-    }
+    collect(&value, &[]);
     let package_name = value
         .get("package")
         .and_then(toml::Value::as_table)
@@ -1293,7 +1287,7 @@ fn load_go_manifest(root: &Path) -> Option<PackageManifest> {
     let text = fs::read_to_string(&path).ok()?;
     let mut dependencies = Vec::new();
     let mut in_require = false;
-    for line in text.lines() {
+    for (index, line) in text.lines().enumerate() {
         let trimmed = line.trim();
         if trimmed.starts_with("require (") {
             in_require = true;
@@ -1324,6 +1318,7 @@ fn load_go_manifest(root: &Path) -> Option<PackageManifest> {
         dependencies.push(Dependency {
             name: name.to_string(),
             kind,
+            line: index as u32 + 1,
         });
     }
     let package_name = text
@@ -1345,6 +1340,46 @@ fn load_go_manifest(root: &Path) -> Option<PackageManifest> {
     })
 }
 
+/// Entries of the top-level `dependencies` table, which other tables' names can resemble.
+fn rockspec_dependencies(text: &str) -> Option<Vec<Dependency>> {
+    let mut parser = tree_sitter::Parser::new();
+    parser
+        .set_language(&crate::lang::grammar(Language::Lua))
+        .ok()?;
+    let tree = parser.parse(text, None)?;
+    let mut cursor = tree.root_node().walk();
+    let table = tree
+        .root_node()
+        .named_children(&mut cursor)
+        .filter(|n| n.kind() == "assignment_statement")
+        .find(|n| {
+            n.named_child(0)
+                .is_some_and(|name| text[name.byte_range()].trim() == "dependencies")
+        })?
+        .named_child(1)?
+        .named_child(0)
+        .filter(|n| n.kind() == "table_constructor")?;
+    let mut cursor = table.walk();
+    let dependencies = table
+        .named_children(&mut cursor)
+        .filter(|field| field.child_by_field_name("name").is_none())
+        .filter_map(|field| field.child_by_field_name("value"))
+        .filter(|value| value.kind() == "string")
+        .filter_map(|value| {
+            let name = text[value.byte_range()]
+                .trim_matches(['\'', '"', '[', ']'])
+                .split_whitespace()
+                .next()?;
+            Some(Dependency {
+                name: name.to_string(),
+                kind: "runtime",
+                line: value.start_position().row as u32 + 1,
+            })
+        })
+        .collect();
+    Some(dependencies)
+}
+
 fn load_lua_manifest(root: &Path) -> Option<PackageManifest> {
     let path = fs::read_dir(root)
         .ok()?
@@ -1352,20 +1387,10 @@ fn load_lua_manifest(root: &Path) -> Option<PackageManifest> {
         .map(|entry| entry.path())
         .find(|path| path.extension().and_then(|ext| ext.to_str()) == Some("rockspec"))?;
     let text = fs::read_to_string(&path).ok()?;
-    let start = text.find("dependencies")?;
-    let open = text[start..].find('{')? + start + 1;
-    let close = text[open..].find('}')? + open;
-    let dependencies = text[open..close]
-        .split(',')
-        .filter_map(|item| {
-            let item = item.trim().trim_matches(|ch| ch == '\'' || ch == '"');
-            let name = item.split_whitespace().next()?.to_string();
-            (!name.is_empty()).then_some(Dependency {
-                name,
-                kind: "runtime",
-            })
-        })
-        .collect();
+    if !text.contains("dependencies") {
+        return None;
+    }
+    let dependencies = rockspec_dependencies(&text).unwrap_or_default();
     Some(PackageManifest {
         source: text.clone(),
         kind: ManifestKind::Lua,

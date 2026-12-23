@@ -42,6 +42,7 @@ Formats: `json`, `text`, `compact` (alias for `text`), `markdown`, `sarif`
 and `github-actions`. JSON includes `v`, `complete`, `ok`, `summary`,
 `findings`, `diagnostics`, `dropped`, and optional `traces`/`fixes`.
 Confidence describes certainty; severity controls the configured verdict.
+Findings about a manifest entry point at the line that declares it.
 
 - **0:** no selected failure.
 - **1:** findings cross the `--fail-on` threshold (`error` by default;
