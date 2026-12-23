@@ -2,7 +2,7 @@ use crate::model::{
     CatalogEntry, CatalogReference, Config, Dependency, Diagnostic, Language, ManifestKind,
     PackageManifest, Project, Root,
 };
-use globset::GlobBuilder;
+use globset::{GlobBuilder, GlobMatcher};
 use ignore::WalkBuilder;
 use rayon::prelude::*;
 use serde_json::Value;
@@ -153,6 +153,7 @@ pub fn discover_with(
         additional_manifests,
         config,
         diagnostics,
+        lookup: Default::default(),
     };
     project.files = std::mem::take(&mut project.files)
         .into_iter()
@@ -366,13 +367,14 @@ fn entry_matches(project: &Project, dir: &str, entry: &str) -> Vec<usize> {
     } else {
         format!("{dir}/{entry}")
     };
+    let pattern = Pattern::new(&joined);
+    let stem = Path::new(&joined);
     project
         .files
         .iter()
         .enumerate()
         .filter(|(_, f)| {
-            let stem = Path::new(&joined);
-            matches_pattern(&f.display_path, &joined)
+            pattern.matches(&f.display_path)
                 || stem.extension().is_none()
                     && f.path
                         .strip_prefix(&project.root)
@@ -382,14 +384,37 @@ fn entry_matches(project: &Project, dir: &str, entry: &str) -> Vec<usize> {
         .collect()
 }
 
+/// A path, directory or glob, compiled once so that it can be matched against many paths.
+pub(crate) struct Pattern {
+    text: String,
+    directory: String,
+    glob: Option<GlobMatcher>,
+}
+
+impl Pattern {
+    pub(crate) fn new(pattern: &str) -> Self {
+        let text = pattern.trim_start_matches("./").replace('\\', "/");
+        // Globs also match Windows separators, which plain comparison does not.
+        let glob = (cfg!(windows) || text.contains(['*', '?', '[', '{']))
+            .then(|| GlobBuilder::new(&text).literal_separator(true).build())
+            .and_then(Result::ok)
+            .map(|glob| glob.compile_matcher());
+        Self {
+            directory: format!("{text}/"),
+            text,
+            glob,
+        }
+    }
+
+    pub(crate) fn matches(&self, path: &str) -> bool {
+        path == self.text
+            || path.starts_with(&self.directory)
+            || self.glob.as_ref().is_some_and(|glob| glob.is_match(path))
+    }
+}
+
 pub fn matches_pattern(path: &str, pattern: &str) -> bool {
-    let pattern = pattern.trim_start_matches("./").replace('\\', "/");
-    path == pattern
-        || path.starts_with(&format!("{pattern}/"))
-        || GlobBuilder::new(&pattern)
-            .literal_separator(true)
-            .build()
-            .is_ok_and(|g| g.compile_matcher().is_match(path))
+    Pattern::new(pattern).matches(path)
 }
 pub fn selected(path: &str, patterns: &[String]) -> bool {
     let positives = patterns.iter().filter(|p| !p.starts_with('!'));
@@ -426,6 +451,7 @@ fn collect_candidates(
                 )
             )
     });
+    let exclude: Vec<_> = config.exclude.iter().map(|p| Pattern::new(p)).collect();
     let mut paths = Vec::new();
     for entry in walker.build() {
         let entry = entry.map_err(|e| e.to_string())?;
@@ -442,7 +468,7 @@ fn collect_candidates(
             continue;
         }
         let path = relative_display(root, entry.path());
-        if config.exclude.iter().any(|p| matches_pattern(&path, p)) {
+        if exclude.iter().any(|p| p.matches(&path)) {
             continue;
         }
         paths.push(entry.path().to_path_buf());

@@ -256,6 +256,8 @@ for uncontested files. It leaves concurrent edits alone and reports conflicts
 with the backup path. Arbitrary
 side effects of your verification command are outside that transaction.
 `--dry-run` skips cache writes as well as file edits.
+Snapshots compare file contents, except for non-source files over 1 MiB, which are
+compared by size and modification time.
 
 The content-aware parse cache defaults to `.deadwood-cache`, or use
 `--cache-location`. Discovery and the graph are rebuilt on every run.

@@ -1,12 +1,15 @@
 use crate::{model::FileRecord, parse};
+use rayon::prelude::*;
 use serde::{Deserialize, Serialize};
 use std::{
     collections::hash_map::DefaultHasher,
     fs,
     hash::{Hash, Hasher},
+    io::Read,
     path::Path,
 };
 const VERSION: u32 = 12;
+const MAX_HASHED_BYTES: u64 = 1024 * 1024;
 #[derive(Serialize, Deserialize)]
 struct Cached {
     version: u32,
@@ -78,6 +81,19 @@ pub(crate) fn is_current(
         && snapshot_with(root, cache) == stamp
 }
 
+/// Identifies a file's contents. Large files that are not source, such as media and databases,
+/// are identified by size and modification time so that they are never read into memory.
+fn file_stamp(path: &Path) -> std::io::Result<u64> {
+    let mut file = fs::File::open(path)?;
+    let metadata = file.metadata()?;
+    if metadata.len() > MAX_HASHED_BYTES && crate::lang::from_path(path).is_none() {
+        return Ok(hash(&(metadata.len(), metadata.modified()?)));
+    }
+    let mut bytes = Vec::new();
+    file.read_to_end(&mut bytes)?;
+    Ok(hash(&bytes))
+}
+
 pub(crate) fn snapshot_inputs(root: &Path, cache: Option<&Path>) -> (u64, Vec<String>) {
     let excluded = cache.and_then(|path| path.canonicalize().ok());
     let mut walker = ignore::WalkBuilder::new(root);
@@ -102,16 +118,21 @@ pub(crate) fn snapshot_inputs(root: &Path, cache: Option<&Path>) -> (u64, Vec<St
                     )
                 )
         });
-    let mut items = Vec::new();
+    let mut paths = Vec::new();
     let mut errors = Vec::new();
     for entry in walker.build() {
         match entry {
-            Ok(e) if e.file_type().is_some_and(|t| t.is_file()) => match fs::read(e.path()) {
-                Ok(bytes) => items.push((e.into_path(), hash(&bytes))),
-                Err(err) => errors.push(format!("{}: {err}", e.path().display())),
-            },
+            Ok(e) if e.file_type().is_some_and(|t| t.is_file()) => paths.push(e.into_path()),
             Ok(_) => (),
             Err(err) => errors.push(err.to_string()),
+        }
+    }
+    let stamps: Vec<_> = paths.par_iter().map(|path| file_stamp(path)).collect();
+    let mut items = Vec::new();
+    for (path, stamp) in paths.into_iter().zip(stamps) {
+        match stamp {
+            Ok(stamp) => items.push((path, stamp)),
+            Err(err) => errors.push(format!("{}: {err}", path.display())),
         }
     }
     items.sort_by(|a, b| a.0.cmp(&b.0));
