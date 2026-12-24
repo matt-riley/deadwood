@@ -1,5 +1,12 @@
 # Changelog
 
+## [0.1.7](https://github.com/matt-riley/deadwood/compare/v0.1.6...v0.1.7) (2026-12-24)
+
+
+### Features
+
+* safer partial fixes, web frameworks, baselines and better output ([#20](https://github.com/matt-riley/deadwood/issues/20)) ([8d009fe](https://github.com/matt-riley/deadwood/commit/8d009fe45d4be79beb2374dc8b393d433682ef78))
+
 ## [0.1.6](https://github.com/matt-riley/deadwood/compare/v0.1.5...v0.1.6) (2026-12-23)
 
 
