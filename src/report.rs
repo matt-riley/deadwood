@@ -4,7 +4,7 @@ use crate::model::{
 };
 use crate::{discover::matches_pattern, resolve};
 use serde_json::json;
-use std::collections::HashSet;
+use std::collections::{BTreeMap, HashSet};
 
 pub const ISSUE_TYPES: &[&str] = &[
     "unused_file",
@@ -72,24 +72,22 @@ pub fn build(project: &Project, graph: &Graph) -> Report {
             .then(a.name.cmp(&b.name))
     });
     findings.dedup_by(|a, b| a.kind == b.kind && a.file == b.file && a.name == b.name);
+    assign_ids(&mut findings);
     let complete = graph.semantic.iter().all(|g| g.complete)
-        && !diagnostics.iter().any(|d| {
-            matches!(
-                d.kind.as_str(),
-                "no_entrypoints"
-                    | "no_source_files"
-                    | "missing_entry"
-                    | "parse_error"
-                    | "unreadable_file"
-                    | "unsupported_analysis"
-                    | "dynamic_reference"
-                    | "semantic_error"
-            )
-        });
+        && !diagnostics.iter().any(|d| is_incomplete(&d.kind));
+    let scope = if complete && graph.unresolved.is_empty() {
+        None
+    } else {
+        incomplete_scope(project, graph, &diagnostics)
+    };
     Report {
         analysis: graph.semantic.iter().map(|g| g.summary()).collect(),
         fixes: Vec::new(),
+        skipped_fixes: Vec::new(),
+        scope,
         traces: Vec::new(),
+        baseline: None,
+        since: None,
         v: 1,
         complete,
         ok: complete && !findings.iter().any(|f| f.severity == "error"),
@@ -116,11 +114,124 @@ pub fn build(project: &Project, graph: &Graph) -> Report {
                         && !(project.config.semantic_go && f.language == crate::model::Language::Go)
                 })
                 .count(),
+            by_kind: count_kinds(&findings),
         },
         findings,
         diagnostics,
         dropped: Dropped::default(),
     }
+}
+fn is_incomplete(kind: &str) -> bool {
+    matches!(
+        kind,
+        "no_entrypoints"
+            | "no_source_files"
+            | "missing_entry"
+            | "parse_error"
+            | "unreadable_file"
+            | "unsupported_analysis"
+            | "dynamic_reference"
+            | "semantic_error"
+    )
+}
+/// Only problems inside a known file can be limited to some packages.
+fn incomplete_scope(
+    project: &Project,
+    graph: &Graph,
+    diagnostics: &[OutputDiagnostic],
+) -> Option<crate::scope::Scope> {
+    let in_file =
+        |d: &&OutputDiagnostic| matches!(d.kind.as_str(), "parse_error" | "dynamic_reference");
+    if !graph.semantic.iter().all(|g| g.complete)
+        || diagnostics
+            .iter()
+            .any(|d| is_incomplete(&d.kind) && !in_file(&d))
+    {
+        return None;
+    }
+    crate::scope::Scope::new(project, graph, diagnostics.iter().filter(in_file).count())
+}
+/// Gives findings without an id one that depends only on their kind, file and name. Repeats and
+/// hash collisions are told apart by their order.
+pub fn assign_ids(findings: &mut [Finding]) {
+    let mut taken: HashSet<_> = findings
+        .iter()
+        .filter(|f| !f.id.is_empty())
+        .map(|f| f.id.clone())
+        .collect();
+    for finding in findings.iter_mut().filter(|f| f.id.is_empty()) {
+        let key = format!("{}\0{}\0{}", finding.kind, finding.file, finding.name);
+        let mut id = fnv1a(&key);
+        let mut repeat = 1;
+        while !taken.insert(id.clone()) {
+            repeat += 1;
+            id = fnv1a(&format!("{key}\0{repeat}"));
+        }
+        finding.id = id;
+    }
+}
+/// 64-bit FNV-1a. Saved baselines depend on it, unlike the standard hasher it never changes.
+fn fnv1a(text: &str) -> String {
+    let hash = text.bytes().fold(0xcbf2_9ce4_8422_2325_u64, |hash, byte| {
+        (hash ^ u64::from(byte)).wrapping_mul(0x0100_0000_01b3)
+    });
+    format!("{hash:016x}")
+}
+pub fn count_kinds(findings: &[Finding]) -> BTreeMap<String, usize> {
+    let mut counts = BTreeMap::new();
+    for finding in findings {
+        *counts.entry(finding.kind.clone()).or_default() += 1;
+    }
+    counts
+}
+/// Brings the counts and verdict in line with `findings` after some were filtered out.
+pub fn recount(report: &mut Report) {
+    report.summary.by_kind = count_kinds(&report.findings);
+    let count = |kind: &str| report.summary.by_kind.get(kind).copied().unwrap_or(0);
+    let files = count("unused_file");
+    let dependencies = count("unused_dependency") + count("unused_dev_dependency");
+    report.summary.unused_files = files;
+    report.summary.unused_dependencies = dependencies;
+    report.ok = report.complete && !report.findings.iter().any(|f| f.severity == "error");
+}
+/// Most useful first: broken references, then whole files and dependencies, then smaller cleanups.
+const KIND_RANK: &[&str] = &[
+    "unresolved",
+    "unlisted_dependency",
+    "unlisted_binary",
+    "catalog_reference",
+    "optional_peer_dependency",
+    "unused_file",
+    "unused_dependency",
+    "unused_dev_dependency",
+    "unused_catalog",
+    "unused_export",
+    "unused_type",
+    "unused_symbol",
+    "unused_class_member",
+    "unused_enum_member",
+    "unused_namespace_member",
+    "unused_namespace_export",
+    "unused_namespace_type",
+    "duplicate_export",
+    "cycle",
+];
+fn rank(findings: &mut [Finding]) {
+    findings.sort_by_cached_key(|f| {
+        (
+            f.severity != "error",
+            match f.confidence.as_str() {
+                "high" => 0,
+                "medium" => 1,
+                _ => 2,
+            },
+            !f.fixable,
+            KIND_RANK.iter().position(|kind| *kind == f.kind),
+            f.file.clone(),
+            f.name.clone(),
+            f.line,
+        )
+    });
 }
 pub fn finding(
     kind: &str,
@@ -132,6 +243,7 @@ pub fn finding(
     evidence: Vec<String>,
 ) -> Finding {
     Finding {
+        id: String::new(),
         kind: kind.into(),
         severity: "error".into(),
         file: file.into(),
@@ -140,6 +252,8 @@ pub fn finding(
         confidence: confidence.into(),
         message: message.into(),
         evidence,
+        fixable: false,
+        fix_requires: Vec::new(),
     }
 }
 fn member_finding(
@@ -255,7 +369,7 @@ fn is_system_import(language: crate::model::Language, raw: &str) -> bool {
         ),
         crate::model::Language::Lua => false,
         crate::model::Language::TypeScript | crate::model::Language::Tsx => {
-            is_node_builtin(&resolve::package_name(raw))
+            raw.starts_with("node:") || is_node_builtin(&resolve::package_name(raw))
         }
     }
 }
@@ -398,34 +512,82 @@ pub fn render_json(mut report: Report, max_tokens: usize) -> String {
     }
 
     let budget = max_tokens.saturating_mul(4);
+    let mut ranked = false;
     loop {
         let encoded = serde_json::to_string(&report).expect("report is serializable");
         if max_tokens == 0 || encoded.len() <= budget {
             return encoded;
         }
         let excess = encoded.len() - budget;
-        if !report.findings.is_empty() {
+        if let Some(baseline) = &mut report.baseline
+            && !baseline.stale_entries.is_empty()
+        {
+            trim(&mut baseline.stale_entries, excess);
+        } else if !report.findings.is_empty() {
+            if !ranked {
+                rank(&mut report.findings);
+                ranked = true;
+            }
             let removed = trim(&mut report.findings, excess);
             report.dropped.not_shown = report.dropped.not_shown.saturating_add(removed);
+            report.dropped.by_kind = report.summary.by_kind.clone();
+            for finding in &report.findings {
+                if let Some(count) = report.dropped.by_kind.get_mut(&finding.kind) {
+                    *count = count.saturating_sub(1);
+                }
+            }
+            report.dropped.by_kind.retain(|_, count| *count > 0);
         } else if !report.traces.is_empty() {
             trim(&mut report.traces, excess);
         } else if !report.diagnostics.is_empty() {
             trim(&mut report.diagnostics, excess);
+        } else if !report.skipped_fixes.is_empty() {
+            trim(&mut report.skipped_fixes, excess);
         } else {
-            let minimal = json!({
-                "v": report.v,
-                "ok": report.ok,
-                "complete": report.complete,
-                "dropped": report.dropped
-            })
-            .to_string();
-            return if minimal.len() <= budget {
-                minimal
-            } else {
-                "{}".into()
+            // Every finding was dropped, so the kinds are only repeated if they fit.
+            let minimal = |dropped: &Dropped| {
+                json!({
+                    "v": report.v,
+                    "ok": report.ok,
+                    "complete": report.complete,
+                    "dropped": dropped
+                })
+                .to_string()
             };
+            let bare = Dropped {
+                not_shown: report.dropped.not_shown,
+                by_kind: BTreeMap::new(),
+            };
+            return [minimal(&report.dropped), minimal(&bare)]
+                .into_iter()
+                .find(|text| text.len() <= budget)
+                .unwrap_or_else(|| "{}".into());
         }
     }
+}
+
+/// What a baseline or `--since` left out, for people.
+pub fn filter_notes(report: &Report) -> Vec<String> {
+    let mut notes = Vec::new();
+    if let Some(since) = &report.since {
+        notes.push(format!(
+            "{} findings hidden because they predate the changes since {}",
+            since.hidden, since.git_ref
+        ));
+    }
+    if let Some(baseline) = &report.baseline {
+        notes.push(format!(
+            "{} findings suppressed by the baseline",
+            baseline.suppressed
+        ));
+        for entry in &baseline.stale_entries {
+            notes.push(format!(
+                "stale baseline entry {} {} {} {}",
+                entry.id, entry.kind, entry.file, entry.name
+            ));
+        }
+    }
+    notes
 }
 
 pub fn render_text(report: &Report) -> String {
@@ -442,6 +604,15 @@ pub fn render_text(report: &Report) -> String {
             fix.action,
             fix.file,
             fix.names.join(", ")
+        ));
+    }
+    for skipped in &report.skipped_fixes {
+        lines.push(format!(
+            "fixes skipped in {} ({} finding{}): {}",
+            skipped.package,
+            skipped.findings,
+            if skipped.findings == 1 { "" } else { "s" },
+            skipped.reasons.join("; ")
         ));
     }
     for trace in &report.traces {
@@ -465,6 +636,7 @@ pub fn render_text(report: &Report) -> String {
             report.dropped.not_shown
         ));
     }
+    lines.extend(filter_notes(report));
     lines.join("\n") + if lines.is_empty() { "" } else { "\n" }
 }
 
@@ -473,6 +645,7 @@ fn is_node_builtin(name: &str) -> bool {
     matches!(
         name,
         "assert"
+            | "async_hooks"
             | "buffer"
             | "child_process"
             | "cluster"
@@ -488,6 +661,7 @@ fn is_node_builtin(name: &str) -> bool {
             | "http"
             | "http2"
             | "https"
+            | "inspector"
             | "module"
             | "net"
             | "os"
@@ -514,6 +688,235 @@ fn is_node_builtin(name: &str) -> bool {
             | "zlib"
             | "test"
     )
+}
+
+/// Commands that a shell, the operating system or a language toolchain provides.
+fn is_system_command(name: &str) -> bool {
+    matches!(
+        name,
+        "" | "!"
+            | "."
+            | ":"
+            | "["
+            | "[["
+            | "awk"
+            | "base64"
+            | "basename"
+            | "bash"
+            | "brew"
+            | "bun"
+            | "bunx"
+            | "bundle"
+            | "cargo"
+            | "cat"
+            | "cd"
+            | "chmod"
+            | "chown"
+            | "clang"
+            | "clear"
+            | "cmake"
+            | "cmp"
+            | "command"
+            | "corepack"
+            | "cp"
+            | "curl"
+            | "cut"
+            | "date"
+            | "deno"
+            | "diff"
+            | "dirname"
+            | "do"
+            | "docker"
+            | "docker-compose"
+            | "done"
+            | "du"
+            | "echo"
+            | "else"
+            | "env"
+            | "eval"
+            | "exec"
+            | "exit"
+            | "export"
+            | "false"
+            | "ffmpeg"
+            | "fi"
+            | "find"
+            | "for"
+            | "gcc"
+            | "gh"
+            | "git"
+            | "go"
+            | "grep"
+            | "gunzip"
+            | "gzip"
+            | "head"
+            | "if"
+            | "java"
+            | "kill"
+            | "killall"
+            | "kubectl"
+            | "ln"
+            | "ls"
+            | "lsof"
+            | "make"
+            | "mkdir"
+            | "mktemp"
+            | "mv"
+            | "nohup"
+            | "node"
+            | "npm"
+            | "npx"
+            | "open"
+            | "openssl"
+            | "perl"
+            | "pip"
+            | "pip3"
+            | "pkill"
+            | "pnpm"
+            | "pnpx"
+            | "podman"
+            | "printf"
+            | "ps"
+            | "psql"
+            | "pwd"
+            | "python"
+            | "python3"
+            | "read"
+            | "readlink"
+            | "realpath"
+            | "rm"
+            | "rmdir"
+            | "rsync"
+            | "ruby"
+            | "rustc"
+            | "rustup"
+            | "scp"
+            | "sed"
+            | "set"
+            | "sh"
+            | "shasum"
+            | "sha256sum"
+            | "sleep"
+            | "sort"
+            | "source"
+            | "ssh"
+            | "stat"
+            | "sudo"
+            | "swift"
+            | "tail"
+            | "tar"
+            | "tee"
+            | "terraform"
+            | "test"
+            | "then"
+            | "time"
+            | "timeout"
+            | "touch"
+            | "tr"
+            | "trap"
+            | "true"
+            | "type"
+            | "uname"
+            | "uniq"
+            | "unzip"
+            | "uv"
+            | "uvx"
+            | "wait"
+            | "wc"
+            | "wget"
+            | "which"
+            | "while"
+            | "xargs"
+            | "xcodebuild"
+            | "xcrun"
+            | "yarn"
+            | "zip"
+            | "zsh"
+    )
+}
+
+/// The package that a `@types` package describes.
+fn typed_package(name: &str) -> Option<String> {
+    let name = name.strip_prefix("@types/")?;
+    Some(match name.split_once("__") {
+        Some((scope, name)) => format!("@{scope}/{name}"),
+        None => name.into(),
+    })
+}
+
+/// Whether source refers to globals that a `@types` package declares, which no import shows.
+fn uses_global_types(
+    file: &crate::model::FileRecord,
+    manifest: &crate::model::PackageManifest,
+    package: &str,
+) -> bool {
+    if !file.language.is_typescript() {
+        return false;
+    }
+    let refers = |names: &[&str]| {
+        file.symbol_references
+            .iter()
+            .any(|name| names.contains(&name.as_str()))
+    };
+    if package == "node" {
+        return file.imports.iter().any(|i| {
+            i.kind == crate::model::ImportKind::Package && is_system_import(file.language, &i.raw)
+        }) || refers(&[
+            "process",
+            "Buffer",
+            "NodeJS",
+            "__dirname",
+            "__filename",
+            "global",
+            "require",
+            "module",
+            "exports",
+            "setImmediate",
+            "clearImmediate",
+        ]) || file.member_references.iter().any(|r| {
+            r.namespace == "import.meta" && matches!(r.member.as_str(), "dirname" | "filename")
+        }) || manifest.no_dom
+            && refers(&[
+                "console",
+                "setTimeout",
+                "setInterval",
+                "clearTimeout",
+                "clearInterval",
+                "queueMicrotask",
+                "structuredClone",
+                "fetch",
+                "performance",
+                "crypto",
+                "URL",
+                "URLSearchParams",
+                "Request",
+                "Response",
+                "Headers",
+                "FormData",
+                "Blob",
+                "Event",
+                "EventTarget",
+                "AbortController",
+                "AbortSignal",
+                "TextEncoder",
+                "TextDecoder",
+                "ReadableStream",
+                "WritableStream",
+                "TransformStream",
+                "WebSocket",
+            ]);
+    }
+    if matches!(package, "mocha" | "jasmine" | "jest") && file.is_test {
+        return true;
+    }
+    if package == "jquery" && refers(&["$", "jQuery"]) {
+        return true;
+    }
+    // `@types/chrome` declares `chrome`, and `@types/google.maps` declares `google`.
+    let global = package.split(['.', '-']).next().unwrap_or(package);
+    file.symbol_references
+        .iter()
+        .any(|name| name.eq_ignore_ascii_case(global))
 }
 
 fn file_findings(project: &Project, graph: &Graph, findings: &mut Vec<Finding>) {
@@ -574,6 +977,9 @@ fn duplicate_findings(project: &Project, _graph: &Graph, findings: &mut Vec<Find
         for names in aliases.into_values() {
             if names.len() > 1 {
                 findings.push(Finding {
+                    id: String::new(),
+                    fixable: false,
+                    fix_requires: Vec::new(),
                     severity: "error".to_string(),
                     kind: "duplicate_export".to_string(),
                     file: file.display_path.clone(),
@@ -630,6 +1036,10 @@ fn typescript_findings(
             .any(|(i, n)| *i == index && n == name)
     };
     if entry && !resolve::include_entry_exports(project, index) {
+        return;
+    }
+    // A declaration file describes code that lives elsewhere, not code to remove.
+    if file.display_path.ends_with(".d.ts") {
         return;
     }
     for export in &file.exports {
@@ -829,20 +1239,27 @@ fn dependency_findings(project: &Project, graph: &Graph, findings: &mut Vec<Find
             {
                 continue;
             }
-            let source_use = graph.package_uses.iter().any(|usage| {
-                owner_matches(usage.file)
-                    && dependency_matches(
-                        project,
-                        manifest,
-                        usage.file,
-                        &dependency.name,
-                        &usage.raw,
-                    )
-            });
-            let script_use = manifest
-                .binaries
-                .iter()
-                .any(|bin| binary_provider(manifest, bin).as_deref() == Some(&dependency.name));
+            let source_use = |name: &str| {
+                graph.package_uses.iter().any(|usage| {
+                    owner_matches(usage.file)
+                        && dependency_matches(project, manifest, usage.file, name, &usage.raw)
+                })
+            };
+            let script_use = |name: &str| {
+                manifest
+                    .binaries
+                    .iter()
+                    .any(|bin| binary_provider(manifest, bin).as_deref() == Some(name))
+            };
+            let types_use = manifest.kind == ManifestKind::Npm
+                && typed_package(&dependency.name).is_some_and(|name| {
+                    source_use(&name)
+                        || script_use(&name)
+                        || manifest.configured_packages.contains(&name)
+                        || project.files.iter().enumerate().any(|(i, file)| {
+                            owner_matches(i) && uses_global_types(file, manifest, &name)
+                        })
+                });
             let tool_use = manifest.kind == ManifestKind::Npm
                 && project.files.iter().enumerate().any(|(i, f)| {
                     let path = f
@@ -860,7 +1277,12 @@ fn dependency_findings(project: &Project, graph: &Graph, findings: &mut Vec<Find
                                 )
                             || crate::discover::plugin_entry(&dependency.name, &path))
                 });
-            if source_use || script_use || tool_use {
+            if source_use(&dependency.name)
+                || script_use(&dependency.name)
+                || manifest.configured_packages.contains(&dependency.name)
+                || types_use
+                || tool_use
+            {
                 continue;
             }
             findings.push(finding(
@@ -870,7 +1292,7 @@ fn dependency_findings(project: &Project, graph: &Graph, findings: &mut Vec<Find
                     "unused_dependency"
                 },
                 &display_path(project, &manifest.path),
-                1,
+                dependency.line,
                 &dependency.name,
                 "medium",
                 "dependency has no reachable reference",
@@ -879,11 +1301,11 @@ fn dependency_findings(project: &Project, graph: &Graph, findings: &mut Vec<Find
         }
         if manifest.kind == ManifestKind::Npm {
             for binary in &manifest.binaries {
-                if binary_provider(manifest, binary).is_none() {
+                if !is_system_command(binary) && binary_provider(manifest, binary).is_none() {
                     findings.push(finding(
                         "unlisted_binary",
                         &display_path(project, &manifest.path),
-                        1,
+                        manifest.binary_lines.get(binary).copied().unwrap_or(1),
                         binary,
                         "medium",
                         "script invokes an undeclared binary",
@@ -904,7 +1326,11 @@ fn dependency_findings(project: &Project, graph: &Graph, findings: &mut Vec<Find
                     findings.push(finding(
                         "optional_peer_dependency",
                         &display_path(project, &manifest.path),
-                        1,
+                        manifest
+                            .dependencies
+                            .iter()
+                            .find(|d| d.name == *peer && d.kind == "peer")
+                            .map_or(1, |d| d.line),
                         peer,
                         "medium",
                         "referenced peer is declared optional",
@@ -920,7 +1346,11 @@ fn unlisted_findings(project: &Project, graph: &Graph, findings: &mut Vec<Findin
     let mut unlisted = HashSet::new();
     for usage in &graph.package_uses {
         let file = &project.files[usage.file];
-        if usage.resolved || usage.inferred || is_system_import(file.language, &usage.raw) {
+        if usage.resolved
+            || usage.inferred
+            || is_system_import(file.language, &usage.raw)
+            || crate::component::is_foreign(project, &file.path)
+        {
             continue;
         }
         let Some(owner) = project.owner(usage.file) else {
@@ -931,6 +1361,12 @@ fn unlisted_findings(project: &Project, graph: &Graph, findings: &mut Vec<Findin
         {
             continue;
         }
+        let types_only = file.language.is_typescript()
+            && file
+                .imports
+                .iter()
+                .filter(|i| i.raw == usage.raw)
+                .all(|i| i.type_only);
         let declared = project
             .manifests()
             .filter(|m| {
@@ -944,7 +1380,8 @@ fn unlisted_findings(project: &Project, graph: &Graph, findings: &mut Vec<Findin
             .any(|manifest| {
                 manifest.dependencies.iter().any(|d| {
                     (!project.config.production || d.kind != "development")
-                        && dependency_matches(project, manifest, usage.file, &d.name, &usage.raw)
+                        && (dependency_matches(project, manifest, usage.file, &d.name, &usage.raw)
+                            || types_only && typed_package(&d.name).as_ref() == Some(&usage.name))
                 })
             });
         if !declared && unlisted.insert((usage.file, usage.name.clone())) {
@@ -1010,7 +1447,7 @@ fn catalog_findings(project: &Project, _graph: &Graph, findings: &mut Vec<Findin
                 findings.push(finding(
                     "catalog_reference",
                     &display_path(project, &manifest.path),
-                    1,
+                    reference.line,
                     &reference.name,
                     "high",
                     "catalog reference has no entry",
@@ -1067,7 +1504,11 @@ mod tests {
         let report = super::Report {
             analysis: Vec::new(),
             fixes: Vec::new(),
+            skipped_fixes: Vec::new(),
+            scope: None,
             traces: Vec::new(),
+            baseline: None,
+            since: None,
             v: 1,
             complete: true,
             ok: true,
@@ -1079,6 +1520,7 @@ mod tests {
                 unused_dependencies: 0,
                 unresolved: 0,
                 parse_errors: 0,
+                by_kind: Default::default(),
             },
             findings: vec![],
             diagnostics: vec![],

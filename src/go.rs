@@ -14,9 +14,9 @@ use std::{
 };
 
 static NEXT: AtomicUsize = AtomicUsize::new(0);
-struct Temporary(PathBuf);
+pub(crate) struct Temporary(pub(crate) PathBuf);
 impl Temporary {
-    fn new() -> Result<Self, String> {
+    pub(crate) fn new() -> Result<Self, String> {
         for _ in 0..100 {
             let path = std::env::temp_dir().join(format!(
                 "deadwood-go-{}-{}",

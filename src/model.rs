@@ -154,6 +154,7 @@ pub enum ManifestKind {
 pub struct Dependency {
     pub name: String,
     pub kind: &'static str,
+    pub line: u32,
 }
 
 #[derive(Clone, Debug, Default)]
@@ -167,6 +168,7 @@ pub struct CatalogEntry {
 pub struct CatalogReference {
     pub namespace: String,
     pub name: String,
+    pub line: u32,
 }
 
 #[derive(Clone, Debug, Default)]
@@ -190,6 +192,14 @@ pub struct PackageManifest {
     pub dependencies: Vec<Dependency>,
     pub optional_peers: Vec<String>,
     pub binaries: Vec<String>,
+    /// The script line that first invokes each of `binaries`.
+    pub binary_lines: BTreeMap<String, u32>,
+    /// Files a deployment platform runs, relative to the project root.
+    pub platform_entries: Vec<String>,
+    /// Packages that configuration files name or imply.
+    pub configured_packages: Vec<String>,
+    /// Whether tsconfig leaves out the DOM, so that Node supplies globals such as `console`.
+    pub no_dom: bool,
     pub catalog_path: Option<PathBuf>,
     pub catalog_entries: Vec<CatalogEntry>,
     pub catalog_references: Vec<CatalogReference>,
@@ -338,7 +348,16 @@ pub struct Report {
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub fixes: Vec<FixAction>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub skipped_fixes: Vec<SkippedFixes>,
+    /// What incomplete analysis could affect, or `None` if that is not known.
+    #[serde(skip)]
+    pub scope: Option<crate::scope::Scope>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub traces: Vec<Trace>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub baseline: Option<BaselineSummary>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub since: Option<SinceSummary>,
     pub v: u8,
     pub complete: bool,
     pub ok: bool,
@@ -357,10 +376,16 @@ pub struct Summary {
     pub unused_dependencies: usize,
     pub unresolved: usize,
     pub parse_errors: usize,
+    /// Every selected finding, including any withheld by the token budget.
+    #[serde(default)]
+    pub by_kind: BTreeMap<String, usize>,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct Finding {
+    /// Derived from the kind, file and name, so it survives edits elsewhere in the file.
+    #[serde(default)]
+    pub id: String,
     pub kind: String,
     pub severity: String,
     pub file: String,
@@ -369,6 +394,39 @@ pub struct Finding {
     pub confidence: String,
     pub message: String,
     pub evidence: Vec<String>,
+    /// Whether `--fix` can change it, given any flags in `fix_requires`.
+    #[serde(default)]
+    pub fixable: bool,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub fix_requires: Vec<String>,
+}
+
+/// A finding recorded in a baseline file. Only the id is matched; the rest is for readers.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct BaselineEntry {
+    pub id: String,
+    pub kind: String,
+    pub file: String,
+    pub name: String,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct BaselineSummary {
+    pub suppressed: usize,
+    pub stale: usize,
+    /// May be cut short by the token budget, unlike `stale`.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub stale_entries: Vec<BaselineEntry>,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct SinceSummary {
+    #[serde(rename = "ref")]
+    pub git_ref: String,
+    pub merge_base: String,
+    pub changed_files: usize,
+    /// Findings left out because the changes did not cause them.
+    pub hidden: usize,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -380,6 +438,8 @@ pub struct OutputDiagnostic {
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
 pub struct Dropped {
     pub not_shown: usize,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub by_kind: BTreeMap<String, usize>,
 }
 
 impl Project {
@@ -495,4 +555,12 @@ pub struct FixAction {
     pub file: String,
     pub action: String,
     pub names: Vec<String>,
+}
+
+/// Findings in one package left alone because incomplete analysis could contradict them.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct SkippedFixes {
+    pub package: String,
+    pub findings: usize,
+    pub reasons: Vec<String>,
 }

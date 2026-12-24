@@ -165,10 +165,12 @@ pub fn sarif(report: &Report) -> String {
         "ruleId":f.kind,"level":if f.severity=="warn"{"warning"}else{"error"},
         "message":{"text":format!("{}: {}",f.name,f.message)},
         "locations":[{"physicalLocation":{"artifactLocation":{"uri":uri(&f.file),"uriBaseId":"%SRCROOT%"},"region":{"startLine":f.line.max(1)}}}],
-        "properties":{"confidence":f.confidence,"evidence":f.evidence}
+        "partialFingerprints":{"deadwoodId/v1":f.id},
+        "properties":{"confidence":f.confidence,"evidence":f.evidence,"fixable":f.fixable}
     })).collect();
     json!({"$schema":"https://json.schemastore.org/sarif-2.1.0.json","version":"2.1.0","runs":[{
         "tool":{"driver":{"name":"deadwood","version":env!("CARGO_PKG_VERSION"),"rules":rules}},
+        "properties":{"baseline":report.baseline,"since":report.since},
         "results":results,"invocations":[{"executionSuccessful":report.complete,
             "toolExecutionNotifications":report.diagnostics.iter().map(|d|json!({"level":"warning","message":{"text":d.message}})).collect::<Vec<_>>()}]
     }]}).to_string()
@@ -190,7 +192,19 @@ pub fn github(report: &Report) -> String {
             .replace('\r', "%0D")
             .replace('\n', "%0A")
     };
-    report
+    // Without these, an incomplete scan fails a job without saying why. They come first
+    // because GitHub limits how many annotations it shows. Unresolved imports are findings.
+    let problems = report
+        .diagnostics
+        .iter()
+        .filter(|d| !report.complete && d.kind != "unresolved_reference")
+        .map(|d| {
+            format!(
+                "::error title=deadwood analysis is incomplete::{}\n",
+                escape(&format!("{}: {}", d.kind, d.message))
+            )
+        });
+    let findings = report
         .findings
         .iter()
         .map(|f| {
@@ -207,7 +221,12 @@ pub fn github(report: &Report) -> String {
                 escape(&format!("{}: {}", f.name, f.message))
             )
         })
-        .collect()
+        .chain(
+            report::filter_notes(report)
+                .into_iter()
+                .map(|note| format!("::notice title=deadwood::{}\n", escape(&note))),
+        );
+    problems.chain(findings).collect()
 }
 pub fn markdown(report: &Report) -> String {
     let escape = |s: &str| s.replace('|', "\\|").replace('\n', " ");
@@ -221,6 +240,9 @@ pub fn markdown(report: &Report) -> String {
             escape(&f.name),
             f.severity
         ));
+    }
+    for note in report::filter_notes(report) {
+        output.push_str(&format!("\n{note}\n"));
     }
     output
 }
@@ -276,6 +298,8 @@ pub fn preprocess(
         {
             return Err("invalid preprocessor report schema".into());
         }
+        report::assign_ids(&mut report.findings);
+        report.summary.by_kind = report::count_kinds(&report.findings);
     }
     Ok(report)
 }

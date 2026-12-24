@@ -4,6 +4,32 @@ Find unused files, dependencies and symbols in TypeScript/JavaScript, Go, Rust,
 and Lua projects. Deadwood is a Rust CLI for humans and agents: JSON is the
 default, with bounded output, evidence, severity and analysis-completeness flags.
 
+## Install
+
+With [Homebrew](https://brew.sh), on macOS or Linux:
+
+```console
+brew install matt-riley/tools/deadwood
+```
+
+Each [release](https://github.com/matt-riley/deadwood/releases) has a binary for
+macOS and Linux (glibc), as `deadwood_<darwin|linux>_<amd64|arm64>.tar.gz`, and a
+`checksums.txt`. For example, on Apple Silicon:
+
+```console
+curl -fsSLO https://github.com/matt-riley/deadwood/releases/download/v0.1.5/deadwood_darwin_arm64.tar.gz
+curl -fsSLO https://github.com/matt-riley/deadwood/releases/download/v0.1.5/checksums.txt
+shasum -a 256 --check --ignore-missing checksums.txt
+tar -xzf deadwood_darwin_arm64.tar.gz
+./deadwood --version
+```
+
+Or build from source with a current stable Rust toolchain and a C compiler:
+
+```console
+cargo install --locked --git https://github.com/matt-riley/deadwood --tag v0.1.5 deadwood-cli
+```
+
 ## Use
 
 ```console
@@ -42,6 +68,7 @@ Formats: `json`, `text`, `compact` (alias for `text`), `markdown`, `sarif`
 and `github-actions`. JSON includes `v`, `complete`, `ok`, `summary`,
 `findings`, `diagnostics`, `dropped`, and optional `traces`/`fixes`.
 Confidence describes certainty; severity controls the configured verdict.
+Findings about a manifest entry point at the line that declares it.
 
 - **0:** no selected failure.
 - **1:** findings cross the `--fail-on` threshold (`error` by default;
@@ -56,6 +83,9 @@ JSON defaults to `--max-tokens 4000` (estimated at four bytes per token).
 Use `0` for unlimited output. Limits from 1 to 19 are rejected before fixes
 run. When the full report cannot fit, the minimum response keeps `v`,
 `complete`, `ok` and the withheld finding count (`dropped.not_shown`).
+When it has to leave findings out, it keeps the most useful ones: errors before
+warnings, then higher confidence, then fixable ones, then broken references
+before unused files, dependencies and symbols.
 `--trace` includes all available file/export/dependency reference traces;
 the targeted flags above narrow them. Traces are static reference citations,
 not runtime execution traces.
@@ -63,11 +93,77 @@ not runtime execution traces.
 `--debug`, `--performance`, `--duration` and `--memory` write diagnostics
 to stderr without contaminating JSON. Memory reporting uses `ps` where available.
 
+### GitHub Actions
+
+This workflow annotates the lines of a pull request that have findings, and
+fails on any finding of `error` severity. GitHub shows only the first ten error
+annotations of a step; the log has them all:
+
+```yaml
+name: Deadwood
+on:
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  deadwood:
+    runs-on: ubuntu-latest
+    env:
+      DEADWOOD_VERSION: v0.1.5
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Install Deadwood
+        working-directory: ${{ runner.temp }}
+        run: |
+          url="https://github.com/matt-riley/deadwood/releases/download/$DEADWOOD_VERSION"
+          curl -fsSLO "$url/deadwood_linux_amd64.tar.gz"
+          curl -fsSLO "$url/checksums.txt"
+          sha256sum --check --ignore-missing checksums.txt
+          tar -xzf deadwood_linux_amd64.tar.gz
+      - name: Find unused code
+        run: |
+          "$RUNNER_TEMP/deadwood" . --format github-actions
+```
+
+To send findings to code scanning instead, replace the last step with these two
+and add `security-events: write` to `permissions`. `--fail-on none` leaves the
+verdict to code scanning; incomplete analysis still fails the job.
+
+```yaml
+      - name: Find unused code
+        run: |
+          "$RUNNER_TEMP/deadwood" . --format sarif --fail-on none > "$RUNNER_TEMP/deadwood.sarif"
+      - uses: github/codeql-action/upload-sarif@536ab0cf61cdc964bbc218ac93b5274e7c297b2c # v4.39.7
+        if: ${{ !cancelled() }}
+        with:
+          sarif_file: ${{ runner.temp }}/deadwood.sarif
+```
+
+### Finding fields for agents
+
+- `id` identifies a finding by its kind, file and name, so it stays the same when
+  lines move or other code changes. Renaming the file or symbol gives a new id.
+  SARIF uses it as the `deadwoodId/v1` partial fingerprint.
+- `fixable` says whether `--fix` can change the finding, worked out by planning
+  the fix. `fix_requires` lists any extra flags that needs. Nothing is fixable
+  while `--fix` would refuse to run, and warnings never are.
+- `summary.by_kind` counts every selected finding, including withheld ones.
+  `dropped.by_kind` counts the withheld ones, and is omitted when there are none
+  or the budget is too small to hold it.
+
+```json
+{"id":"568c649174bae5e2","kind":"unused_file","name":"src/dead.ts","fixable":true,"fix_requires":["--allow-remove-files"]}
+```
+
 ## Analysis support
 
 | Language | Discovery and resolution |
 |---|---|
-| TypeScript/JavaScript | ESM/CommonJS, destructured bindings, barrels, namespace imports, aliases, JSONC/inherited tsconfig paths, source-first build outputs, workspace packages and conditional/wildcard package imports/exports |
+| TypeScript/JavaScript | Astro, Vue and Svelte component scripts, ESM/CommonJS, destructured bindings, barrels, namespace imports, aliases, JSONC/inherited tsconfig paths, source-first build outputs, workspace packages and conditional/wildcard package imports/exports |
 | Go | go.mod/go.work, local replace directives within the scanned tree, complete package siblings, initializers, build tags and OS/architecture filename suffixes |
 | Rust | Cargo workspace members and custom targets, build dependencies, nested modules, path attributes, grouped/aliased uses, self/super/crate paths, public library boundaries, static cfg and default/selected features |
 | Lua | require/dofile/loadfile, returned module tables, configurable package paths and rock-to-module providers, Neovim/LÖVE entry conventions |
@@ -84,8 +180,24 @@ diagnostics instead of unsafe deletion candidates. A dynamic import with a
 literal path keeps the target's exports because consumers can access the
 whole namespace. Named re-exports keep the source binding they require.
 Imported non-source files (CSS, JSON, `?raw`/`?url` assets) resolve when they
-exist, and packages loaded by an imported stylesheet count as used. Components
-without a configured compiler stay unresolved because they can hide imports.
+exist, and packages loaded by an imported stylesheet count as used.
+
+`.astro`, `.vue` and `.svelte` files need no compiler. Deadwood reads their
+frontmatter, `<script>` blocks, `<script src>` and stylesheet imports, and counts
+names used in the markup as uses. A component that nothing imports is reported as
+an unused file, but names inside a component are never reported or edited.
+Markdown and MDX pages count as uses of the components they import when Astro,
+VitePress or an MDX package is a dependency. A configured compiler for an
+extension replaces this. MDX elsewhere, Marko and CoffeeScript files stay
+unresolved because they can hide imports.
+
+`cloudflare:*`, `bun:*` and `virtual:*` modules are provided by the platform, as are
+`astro:*`, SvelteKit's `$app`/`$env` and Nuxt's `#imports`/`#app` when that
+framework is a dependency. `$lib`, and `~`/`@` in Nuxt and `@` in Vue, resolve to
+source without a tsconfig alias. An `@types` package counts as used with the
+package it describes, when tsconfig names it, or when its globals appear in source.
+Standard system commands in scripts are not unlisted binaries.
+
 Declarations in generated Go files, Go test harnesses, exported receiver methods, Rust trait implementations/tests and LÖVE callbacks are conservatively
 preserved. So are Rust items exported by attributes such as `#[no_mangle]`,
 `#[wasm_bindgen]`, `#[napi]` and `#[pyfunction]`.
@@ -101,7 +213,10 @@ Paths into another workspace crate are followed to its library, including throug
 `[lib] name`, renamed dependencies and `pub extern crate` or `pub use` re-exports.
 
 Built-in entry adapters cover Next, Remix/React Router, Astro, SvelteKit, Nuxt,
-Storybook and common test/config files. They activate from package dependencies;
+Storybook, common Vue routing and auto-import plugins, and common test/config
+files. Wrangler configuration files supply their `main` entries, including those of
+each environment. Source files named in a `*.config.*` file, and ambient `.d.ts`
+files, count as used. Framework adapters activate from package dependencies;
 `plugins = ["neovim", "love"]` enables Lua conventions explicitly. Adapters
 are package-relative, and runtime framework entries remain active in production.
 
@@ -168,6 +283,91 @@ Start a comment with `deadwood-ignore` (all issues) or
 its own line and the next line. String literals do not count as comments.
 Tag filters use adjacent documentation tags, e.g. `/** @internal */`.
 
+## Failing only on new findings
+
+### Baseline
+
+```console
+deadwood . --write-baseline deadwood-baseline.json
+deadwood . --baseline deadwood-baseline.json
+```
+
+`--write-baseline` records the current findings, one per line and sorted, and
+exits 0 unless the analysis is incomplete. It replaces an existing baseline but
+refuses to overwrite any other file. Commit the file, then pass it with
+`--baseline`: recorded findings are left out of the list, the summary and the
+exit status, and `baseline.suppressed` counts them.
+
+```json
+"baseline":{"suppressed":12,"stale":1,"stale_entries":[{"id":"568c649174bae5e2","kind":"unused_file","file":"src/dead.ts","name":"src/dead.ts"}]}
+```
+
+Stale entries no longer match a finding. They never fail a run; write the
+baseline again to drop them. They are not worked out while analysis is
+incomplete, or for issue types that are switched off. Use the same scan flags
+(such as `--production`) when writing and reading a baseline. Entries match by
+finding `id`, so renaming a file or symbol makes its finding new again.
+
+### Changed code
+
+```console
+deadwood . --since origin/main
+```
+
+`--since` analyses the whole project, then reports:
+
+- every finding in a file changed since the merge base of `HEAD` and the ref,
+  however old the finding is. Uncommitted and untracked files count as changed.
+- a finding in an unchanged file only if the merge base did not have it, for
+  example an export whose last use you removed.
+
+For the second group Deadwood checks the merge base out into a temporary
+directory and scans it with today's `deadwood.toml`, so expect about twice the
+scan time. Your working tree and index are not touched. Because both sides use
+the same settings, a settings change alone adds no findings in unchanged files.
+If the merge base cannot be analysed, only changed files are reported and a
+`since_comparison` diagnostic says why.
+
+```json
+"since":{"ref":"origin/main","merge_base":"2d3218ac…","changed_files":3,"hidden":40}
+```
+
+`hidden` counts the findings left out. The ref must exist locally and share
+history with `HEAD`; in GitHub Actions, check out with `fetch-depth: 0`.
+
+### Combining them
+
+Both filters can be used together and with `--workspace`; a finding must pass
+all of them to be shown. Exit codes follow the findings that are left, and
+incomplete analysis still exits 2. `--fix` only changes findings that are left,
+and the counts above show how many it passed over. Files edited by `--fix` do
+not count as changed in its rescan.
+
+## Starting out and understanding findings
+
+```console
+deadwood init
+deadwood explain unused_export
+deadwood explain 568c649174bae5e2 --format text
+```
+
+`deadwood init [PATH]` writes a starter `deadwood.toml` in the project root. It
+lists the entry points found without any settings, excludes fixture directories
+that no other code imports, and turns on the Neovim or LÖVE conventions if they
+apply. An existing file is only replaced with `--force`.
+
+`deadwood explain <kind>` describes an issue type. `deadwood explain <id> [PATH]`
+scans the project and explains one finding: what it means, the evidence and
+references behind it, how to fix it (and whether `--fix` can), and how to
+suppress or configure it. Give it the path and flags of the scan that reported
+the finding; `--baseline` and `--since` do not hide anything from it. Both
+commands print JSON unless given `--format text`.
+
+`init` and `explain` are commands only as the first argument. On its own, either
+word still scans a file or directory of that name if there is one, with a note on
+stderr; `deadwood init .` always runs the command and `deadwood ./init` always
+scans the directory.
+
 ## Compiler-backed Go
 
 The default scan stays parser-only. `--semantic-go` opts into Go's compiler
@@ -176,7 +376,7 @@ bindings and a shared declaration/reference graph:
 ```console
 deadwood . --semantic-go --go-downloads
 deadwood . --semantic-go
-deadwood . --semantic-go --go-tags integration --go-target linux/amd64 --production
+deadwood . --semantic-go --go-tags integration --target linux/amd64 --production
 ```
 
 Requires Go **1.26+**. The Rust binary embeds the small Go adapter and pinned
@@ -192,6 +392,12 @@ heuristic fallback, and block fixes.
 
 The adapter honors modules/local replacements, root `go.work`, build tags,
 OS/architecture, `CGO_ENABLED`, production/test profiles and embedded files.
+Without a root `go.work`, every module that owns a scanned Go file is loaded on
+its own terms (its `replace` lines, or a `go.work` between it and the root) and the
+results are merged, so a symbol used from another module counts as used. Nothing
+is written to the repository. If a module fails to load, the diagnostic names it
+and the whole Go analysis is incomplete; `ignore_workspaces` leaves a module out.
+Modules under `testdata`, `_*` and `.*` directories are skipped.
 Compiler identities distinguish shadowing and same-named methods. Roots cover
 initialization, main/test harnesses, configured entries and public library APIs.
 `include_entry_exports = true` checks those APIs rather than assuming external
@@ -248,8 +454,20 @@ without one they are skipped. Choose verification covering the profiles you
 intend to support. Default/anonymous expressions and native symbols are not
 blindly deleted.
 
-The planner rejects incomplete/unresolved analysis, stale snapshots, symlinks
-and escaped paths. Apply creates byte-exact backups under
+Incomplete analysis and unresolved references block fixes only in the packages
+they could affect: the package with the problem, everything it contains, declares,
+aliases or imports (transitively), and the manifests above it. A computed
+reference could name any file, so it blocks file and export edits everywhere;
+other packages' dependencies can still be removed if all of their code is already
+in use and they do not call the package with the reference. Imports of existing
+code that was not scanned are treated the same way. A missing file is assumed to
+use only what its package can reach. Problems that cannot be limited to a package,
+such as missing entries, unreadable files and failed compiler analysis, block
+every fix. `skipped_fixes` lists each skipped package, its finding count and the
+reasons; the exit code is still 2 when analysis is incomplete. If no safe fix
+remains, the run is refused.
+
+The planner rejects stale snapshots, symlinks and escaped paths. Apply creates byte-exact backups under
 `.deadwood-backup/<run>/`, writes atomically, verifies when requested and
 rescans. If a write or verification fails, rollback restores contents and permissions
 for uncontested files. It leaves concurrent edits alone and reports conflicts
@@ -273,8 +491,9 @@ covers. This is **not a claim of complete Knip ecosystem parity**:
 - The full Knip plugin/configuration-extractor catalog is not ported. Built-in
   adapters discover conventional entries, not every framework configuration
   string. Use explicit entries/paths/ignores or trusted compilers for the rest.
-- Non-source component formats require a compiler; there are no bundled Vue,
-  Svelte or Astro component compilers.
+- Vue, Svelte and Astro scripts are read, not compiled: names in markup are matched
+  as text, so an unused import in a component is not detected. Other component
+  formats require a compiler.
 - Parser-only native usage is conservative static analysis. Opt-in Go semantics
   adds compiler binding/type checking, but not full flow/reflection analysis.
   Rust macro expansion and full Cargo feature/target unification remain out of

@@ -197,3 +197,48 @@ fn import_and_export_aliases_bind_the_exported_name() {
     assert!(!has(&r, "unused_export", "value"), "{:?}", r.findings);
     assert!(!has(&r, "unused_export", "alias"));
 }
+
+#[test]
+fn importing_another_workspace_package_uses_the_dependency_on_it() {
+    let f = Fixture::new(&[
+        (
+            "package.json",
+            r#"{"private":true,"workspaces":["packages/*"]}"#,
+        ),
+        (
+            "packages/lib/package.json",
+            r#"{"name":"@x/lib","main":"src/index.ts"}"#,
+        ),
+        ("packages/lib/src/index.ts", "export const a=1;"),
+        ("packages/lib/src/sub.ts", "export const b=1;"),
+        (
+            "packages/idle/package.json",
+            r#"{"name":"@x/idle","main":"src/index.ts"}"#,
+        ),
+        ("packages/idle/src/index.ts", "export const c=1;"),
+        (
+            "packages/app/package.json",
+            r#"{"name":"@x/app","dependencies":{"@x/lib":"workspace:*","@x/idle":"workspace:*"}}"#,
+        ),
+        (
+            "packages/app/src/index.ts",
+            "import{a}from'@x/lib';console.log(a);",
+        ),
+        (
+            "packages/deep/package.json",
+            r#"{"name":"@x/deep","dependencies":{"@x/lib":"workspace:*"}}"#,
+        ),
+        (
+            "packages/deep/src/index.ts",
+            "import{b}from'@x/lib/src/sub';console.log(b);",
+        ),
+    ]);
+    let r = f.report();
+    let found: Vec<_> = r
+        .findings
+        .iter()
+        .filter(|f| f.kind.contains("dependency"))
+        .map(|f| (f.file.as_str(), f.name.as_str()))
+        .collect();
+    assert_eq!(found, [("packages/app/package.json", "@x/idle")]);
+}

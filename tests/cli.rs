@@ -121,6 +121,12 @@ fn missing_entries_are_incomplete_and_invalid_config_is_an_error() {
     let o = cli(&f, &[]);
     assert_eq!(o.status.code(), Some(2));
     assert_eq!(doc(&o)["complete"], false);
+    let o = cli(&f, &["--format", "github-actions"]);
+    let text = String::from_utf8(o.stdout).unwrap();
+    assert!(
+        text.starts_with("::error title=deadwood analysis is incomplete::"),
+        "{text}"
+    );
     let o = cli(&f, &["--config", "missing.toml"]);
     assert_eq!(o.status.code(), Some(2));
     f.write("deadwood.toml", "typo=true\n");

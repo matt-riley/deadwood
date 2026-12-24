@@ -8,7 +8,7 @@ use std::{
     io::Read,
     path::Path,
 };
-const VERSION: u32 = 12;
+const VERSION: u32 = 13;
 const MAX_HASHED_BYTES: u64 = 1024 * 1024;
 #[derive(Serialize, Deserialize)]
 struct Cached {

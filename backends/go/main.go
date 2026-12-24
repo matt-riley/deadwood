@@ -88,6 +88,7 @@ type builder struct {
 	fset  *token.FileSet
 	graph Graph
 	decls map[string]Declaration
+	names map[string]string
 	units []unit
 	named []*types.Named
 }
@@ -148,6 +149,36 @@ func named(t types.Type) *types.Named {
 	n, _ := t.(*types.Named)
 	return n
 }
+func receiver(obj types.Object) *types.Named {
+	if fn, ok := obj.(*types.Func); ok {
+		if recv := fn.Type().(*types.Signature).Recv(); recv != nil {
+			return named(recv.Type())
+		}
+	}
+	return nil
+}
+func qualifiedName(obj types.Object) string {
+	name := obj.Name()
+	if n := receiver(obj); n != nil {
+		name = n.Obj().Name() + "." + name
+	}
+	if obj.Pkg() != nil {
+		name = obj.Pkg().Path() + "." + name
+	}
+	return name
+}
+
+// Modules can require a published copy of a module that is also in the repository.
+func (b *builder) target(obj types.Object) string {
+	id := b.id(obj)
+	if id == "" || b.decls[id].ID != "" || obj.Pkg() == nil || b.decls["package:"+obj.Pkg().Path()].ID == "" {
+		return id
+	}
+	if obj.Parent() != obj.Pkg().Scope() && receiver(obj) == nil {
+		return ""
+	}
+	return b.names[qualifiedName(origin(obj))]
+}
 func (b *builder) add(obj types.Object, node ast.Node, reportable bool) string {
 	id := b.id(obj)
 	if id == "" {
@@ -162,15 +193,12 @@ func (b *builder) add(obj types.Object, node ast.Node, reportable bool) string {
 			b.named = append(b.named, n)
 		}
 	}
-	if fn, ok := obj.(*types.Func); ok {
-		if recv := fn.Type().(*types.Signature).Recv(); recv != nil {
-			if n := named(recv.Type()); n != nil {
-				name = n.Obj().Name() + "." + name
-				v := b.id(n.Obj())
-				owner = &v
-			}
-		}
+	if n := receiver(obj); n != nil {
+		name = n.Obj().Name() + "." + name
+		v := b.id(n.Obj())
+		owner = &v
 	}
+	b.names[qualifiedName(obj)] = id
 	span := b.span(node)
 	// Generated compiler files participate in binding, but are not deletion candidates.
 	reportable = reportable && !filepath.IsAbs(span.File)
@@ -360,7 +388,7 @@ func (b *builder) references() {
 			for _, owner := range u.owners {
 				switch n := node.(type) {
 				case *ast.Ident:
-					b.edge(owner, b.id(u.pkg.TypesInfo.Uses[n]), span)
+					b.edge(owner, b.target(u.pkg.TypesInfo.Uses[n]), span)
 				case *ast.SelectorExpr:
 					if selection := u.pkg.TypesInfo.Selections[n]; selection != nil {
 						b.dispatch(owner, selection, span)
@@ -428,7 +456,23 @@ func (b *builder) load(ctx context.Context, req Request, env []string) []*packag
 		groups = []string{req.Root}
 	}
 	var loaded []*packages.Package
+	reported := map[string]bool{}
 	for _, dir := range groups {
+		// With several modules, say which one failed, once for each problem.
+		fail := func(module *packages.Module, message string) {
+			if len(groups) > 1 {
+				name := b.path(dir)
+				if module != nil && module.Dir != "" && !filepath.IsAbs(b.path(module.Dir)) {
+					name = b.path(module.Dir)
+				}
+				message = "Go module " + name + ": " + message
+				if reported[message] {
+					return
+				}
+				reported[message] = true
+			}
+			b.fail(message)
+		}
 		patterns := []string{"./..."}
 		if workErr == nil {
 			patterns = nil
@@ -442,7 +486,7 @@ func (b *builder) load(ctx context.Context, req Request, env []string) []*packag
 		}
 		metadata, err := packages.Load(cfg, patterns...)
 		if err != nil {
-			b.fail(err.Error())
+			fail(nil, err.Error())
 			continue
 		}
 		// Load typed syntax for local replacement dependencies too, not the entire stdlib.
@@ -458,12 +502,12 @@ func (b *builder) load(ctx context.Context, req Request, env []string) []*packag
 		cfg.Mode = packages.LoadSyntax | packages.NeedModule | packages.NeedEmbedFiles
 		pkgs, err := packages.Load(cfg, patterns...)
 		if err != nil {
-			b.fail(err.Error())
+			fail(nil, err.Error())
 			continue
 		}
 		packages.Visit(pkgs, nil, func(p *packages.Package) {
 			for _, err := range p.Errors {
-				b.fail(err.Error())
+				fail(p.Module, err.Error())
 			}
 		})
 		loaded = append(loaded, pkgs...)
@@ -471,10 +515,14 @@ func (b *builder) load(ctx context.Context, req Request, env []string) []*packag
 	return loaded
 }
 func moduleKey(p *packages.Package) string {
-	if p.Module != nil {
-		return p.Module.Path
+	if p.Module == nil {
+		return p.PkgPath
 	}
-	return p.PkgPath
+	// Separate modules can declare the same path.
+	if p.Module.Dir != "" {
+		return p.Module.Dir
+	}
+	return p.Module.Path
 }
 func (b *builder) rootsFor(p *packages.Package, req Request, library bool) {
 	for _, u := range b.units {
@@ -611,7 +659,7 @@ func (b *builder) finish() {
 	})
 }
 func analyze(ctx context.Context, req Request) Graph {
-	b := builder{root: req.Root, fset: token.NewFileSet(), decls: map[string]Declaration{}}
+	b := builder{root: req.Root, fset: token.NewFileSet(), decls: map[string]Declaration{}, names: map[string]string{}}
 	b.graph = Graph{V: 1, Language: "Go", Complete: true, Profile: map[string]string{"toolchain": runtime.Version(), "tests": strconv.FormatBool(req.Tests), "tags": strings.Join(req.Tags, ",")},
 		Declarations: []Declaration{}, References: []Reference{}, Roots: []Root{}, Packages: []Package{}, Diagnostics: []Diagnostic{}}
 	if req.Root == "" || len(req.Dirs) == 0 {
